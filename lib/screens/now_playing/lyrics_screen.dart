@@ -98,19 +98,19 @@ class _LyricsScreenState extends ConsumerState<LyricsScreen>
     final initial = widget.lyricsResult;
     if (initial != null && initial.hasLyrics) {
       _activeResult = initial;
-      _initFromActiveResult();
+      _initFromActiveResult(fromInitState: true);
     } else {
       _activeResult = initial ?? LyricsResult();
-      _initFromActiveResult();
+      _initFromActiveResult(fromInitState: true);
       _isLoading = true;
       _loadLyrics(forceRefresh: false);
     }
   }
 
-  void _initFromActiveResult() {
+  void _initFromActiveResult({bool fromInitState = false}) {
     if (_activeResult.candidates.isNotEmpty) {
       _selectedCandidate = _activeResult.candidates.first;
-      _applyCandidate(_selectedCandidate!, clearSavedState: false);
+      _setCandidateFields(_selectedCandidate!);
     } else {
       _selectedCandidate = LyricsCandidate(
         id: 0,
@@ -127,8 +127,15 @@ class _LyricsScreenState extends ConsumerState<LyricsScreen>
       _currentPlainLyrics = _activeResult.plain;
     }
 
-    // Restore previously saved lyrics state (language + explanations)
-    _restoreSavedState();
+    // Restore previously saved lyrics state after first frame if called in initState
+    // so setState() is never invoked synchronously during initState().
+    if (fromInitState) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _restoreSavedState();
+      });
+    } else {
+      _restoreSavedState();
+    }
   }
 
   Future<void> _loadLyrics({bool forceRefresh = false}) async {
@@ -153,8 +160,8 @@ class _LyricsScreenState extends ConsumerState<LyricsScreen>
       setState(() {
         _activeResult = res;
         _isLoading = false;
-        _initFromActiveResult();
       });
+      _initFromActiveResult();
     } catch (_) {
       if (!mounted) return;
       setState(() {
@@ -166,13 +173,18 @@ class _LyricsScreenState extends ConsumerState<LyricsScreen>
   /// Restores the last active translation language and explanation state from local storage.
   /// If a translation was active, it re-applies it from cache (no API call needed).
   void _restoreSavedState() {
-    final savedLang = StorageService.getSetting(
+    final perTrackLang = StorageService.getSetting(
       '${_trackCacheKey}_language',
+      defaultValue: '',
+    ) as String;
+    final globalLastLang = StorageService.getSetting(
+      LyricsService.lastLanguageKey,
       defaultValue: 'Original',
     ) as String;
 
-    if (savedLang != 'Original' && savedLang.isNotEmpty) {
-      // Re-apply translation from cache (translateLyrics will hit local cache first)
+    final savedLang = perTrackLang.isNotEmpty ? perTrackLang : globalLastLang;
+
+    if (savedLang != 'Original' && savedLang.isNotEmpty && _activeResult.hasLyrics) {
       _translateLyrics(savedLang);
     }
 
@@ -181,7 +193,6 @@ class _LyricsScreenState extends ConsumerState<LyricsScreen>
       defaultValue: false,
     );
     if (savedExplanations == true) {
-      // Delay so the translation can settle first
       Future.delayed(const Duration(milliseconds: 300), () {
         if (mounted && !_isTranslating) {
           _toggleLineExplanations();
@@ -190,24 +201,27 @@ class _LyricsScreenState extends ConsumerState<LyricsScreen>
     }
   }
 
+  void _setCandidateFields(LyricsCandidate candidate) {
+    _selectedCandidate = candidate;
+    _activeLanguage = 'Original';
+    _lineExplanations = {};
+    _showExplanations = false;
+    if (candidate.syncedLyrics != null && candidate.syncedLyrics!.isNotEmpty) {
+      _currentSyncedLines = parseLrc(candidate.syncedLyrics!);
+      _originalSyncedLines = _currentSyncedLines;
+      _currentPlainLyrics = candidate.plainLyrics;
+    } else {
+      _currentSyncedLines = null;
+      _originalSyncedLines = null;
+      _currentPlainLyrics = candidate.plainLyrics;
+    }
+    _activeLineIndex = -1;
+  }
+
   void _applyCandidate(LyricsCandidate candidate, {bool clearSavedState = true}) {
     setState(() {
-      _selectedCandidate = candidate;
-      _activeLanguage = 'Original';
-      _lineExplanations = {};
-      _showExplanations = false;
-      if (candidate.syncedLyrics != null && candidate.syncedLyrics!.isNotEmpty) {
-        _currentSyncedLines = parseLrc(candidate.syncedLyrics!);
-        _originalSyncedLines = _currentSyncedLines;
-        _currentPlainLyrics = candidate.plainLyrics;
-      } else {
-        _currentSyncedLines = null;
-        _originalSyncedLines = null;
-        _currentPlainLyrics = candidate.plainLyrics;
-      }
-      _activeLineIndex = -1;
+      _setCandidateFields(candidate);
     });
-    // Only clear saved state when user manually switches versions, not during init
     if (clearSavedState) {
       StorageService.saveSetting('${_trackCacheKey}_language', 'Original');
       StorageService.saveSetting('${_trackCacheKey}_explanations', false);
@@ -215,6 +229,10 @@ class _LyricsScreenState extends ConsumerState<LyricsScreen>
   }
 
   Future<void> _translateLyrics(String targetLang, [VoidCallback? onStateUpdated]) async {
+    // Persist user selection immediately so minimizing mid-translation keeps the chosen language.
+    StorageService.saveSetting('${_trackCacheKey}_language', targetLang);
+    StorageService.saveSetting(LyricsService.lastLanguageKey, targetLang);
+
     if (targetLang == 'Original') {
       setState(() {
         _activeLanguage = 'Original';
@@ -223,8 +241,6 @@ class _LyricsScreenState extends ConsumerState<LyricsScreen>
         _isTranslating = false;
         _showExplanations = false;
       });
-      // Persist the language choice
-      StorageService.saveSetting('${_trackCacheKey}_language', 'Original');
       onStateUpdated?.call();
       return;
     }
@@ -232,7 +248,7 @@ class _LyricsScreenState extends ConsumerState<LyricsScreen>
     setState(() {
       _activeLanguage = targetLang;
       _isTranslating = true;
-      _showExplanations = false; // Hide summary/explanations when changing lyric language
+      _showExplanations = false;
     });
     onStateUpdated?.call();
 
@@ -241,6 +257,7 @@ class _LyricsScreenState extends ConsumerState<LyricsScreen>
         final textToTranslate = _originalSyncedLines!.map((l) => l.text).join('\n');
         final translatedText = await LyricsService.instance.translateLyrics(
           trackId: '${widget.track.id}_${_selectedCandidate?.id ?? 0}',
+          baseTrackId: widget.track.id,
           lyricsText: textToTranslate,
           targetLanguage: targetLang,
         );
@@ -295,6 +312,7 @@ class _LyricsScreenState extends ConsumerState<LyricsScreen>
         if (plainText.isNotEmpty) {
           final translatedText = await LyricsService.instance.translateLyrics(
             trackId: '${widget.track.id}_${_selectedCandidate?.id ?? 0}',
+            baseTrackId: widget.track.id,
             lyricsText: plainText,
             targetLanguage: targetLang,
           );

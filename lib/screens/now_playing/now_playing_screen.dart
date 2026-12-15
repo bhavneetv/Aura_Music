@@ -25,6 +25,7 @@ import 'package:flutter/foundation.dart';
 import '../splash/splash_screen.dart';
 import '../equalizer/equalizer_screen.dart';
 import '../settings/widgets/music_haptics_settings_card.dart';
+import '../../services/haptics/haptic_settings.dart';
 import 'lyrics_screen.dart';
 import '../../services/auth/auth_service.dart';
 import '../../services/playlist/playlist_repository.dart';
@@ -519,9 +520,14 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> with Ticker
                   onPressed: () => Navigator.pop(context),
                 ),
                 const Spacer(),
+                MusicHapticsQuickButton(
+                  accentColor: customBranding.accentColor,
+                  idleColor: iconColor.withValues(alpha: 0.72),
+                ),
+                const SizedBox(width: 2),
                 SizedBox(
-                  width: 48,
-                  height: 48,
+                  width: 44,
+                  height: 44,
                   child: Center(child: _buildDownloadButton(track, customBranding, isDark)),
                 ),
                 IconButton(
@@ -1362,6 +1368,25 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> with Ticker
               onTap: () => _showQueueBottomSheet(state, notifier),
             ),
           ),
+
+          // Music Haptics On/Off Option
+          Expanded(
+            child: Consumer(
+              builder: (context, ref, _) {
+                final hapticsOn = ref.watch(hapticSettingsProvider.select((s) => s.enabled));
+                return GestureDetector(
+                  onLongPress: () => showMusicHapticsBottomSheet(context, accentColor),
+                  child: _buildActionButton(
+                    icon: Icons.multitrack_audio_rounded,
+                    label: hapticsOn ? 'Haptics' : 'Haptics Off',
+                    isActive: hapticsOn,
+                    accentColor: accentColor,
+                    onTap: () => ref.read(hapticSettingsProvider.notifier).setEnabled(!hapticsOn),
+                  ),
+                );
+              },
+            ),
+          ),
         ],
       ),
     );
@@ -1610,20 +1635,60 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> with Ticker
         children: [
           const Divider(height: 1),
           const SizedBox(height: 12),
-          // Theme & info pills row
-          if (summary.theme.isNotEmpty || summary.emotions.isNotEmpty)
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                if (summary.theme.isNotEmpty)
-                  _buildInfoPill('🎵', summary.theme, isDark, accentColor),
-                if (summary.emotions.isNotEmpty)
-                  _buildInfoPill('💫', summary.emotions, isDark, accentColor),
-              ],
+          if (summary.isFallback) ...[
+            Text(
+              summary.theme,
+              style: TextStyle(
+                fontSize: 13,
+                height: 1.45,
+                color: textColor.withValues(alpha: 0.78),
+              ),
             ),
-          if (summary.theme.isNotEmpty || summary.emotions.isNotEmpty)
-            const SizedBox(height: 16),
+            const SizedBox(height: 10),
+            OutlinedButton.icon(
+              onPressed: () => _fetchSongSummary(
+                ref.read(playbackProvider).currentTrack!,
+                forceRefresh: true,
+              ),
+              icon: Icon(Icons.refresh_rounded, size: 16, color: accentColor),
+              label: Text(
+                'Retry AI Summary',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: accentColor),
+              ),
+              style: OutlinedButton.styleFrom(
+                side: BorderSide(color: accentColor.withValues(alpha: 0.35)),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              ),
+            ),
+          ] else ...[
+            if (summary.theme.isNotEmpty) ...[
+              Text(
+                summary.theme,
+                style: TextStyle(
+                  fontSize: 13.5,
+                  height: 1.5,
+                  color: textColor.withValues(alpha: 0.9),
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+              const SizedBox(height: 12),
+            ],
+            if (summary.emotions.isNotEmpty) ...[
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: summary.emotions
+                    .split(',')
+                    .map((e) => e.trim())
+                    .where((e) => e.isNotEmpty)
+                    .take(6)
+                    .map((emotion) => _buildInfoPill('💫', emotion, isDark, accentColor))
+                    .toList(),
+              ),
+              const SizedBox(height: 14),
+            ],
+          ],
 
           // Karaoke Lyrics View
           if (summary.lineByLineExplanations.isNotEmpty) ...[
@@ -1766,8 +1831,8 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> with Ticker
                 ),
               );
             }),
-          ] else ...[
-            // Fallback: show message and cultural notes
+          ] else if (!summary.isFallback) ...[
+            // Show message and cultural notes
             if (summary.message.isNotEmpty) ...[
               _buildSummaryRow('📝', 'Message', summary.message, textColor, subtleColor),
               const SizedBox(height: 10),
@@ -1931,9 +1996,18 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> with Ticker
                         ],
                       ),
                     ),
-                    IconButton(
-                      icon: Icon(Icons.queue_music_rounded, color: textColor, size: 24),
-                      onPressed: () => _showQueueBottomSheet(state, notifier),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        MusicHapticsQuickButton(
+                          accentColor: accentColor,
+                          idleColor: textColor.withValues(alpha: 0.72),
+                        ),
+                        IconButton(
+                          icon: Icon(Icons.queue_music_rounded, color: textColor, size: 24),
+                          onPressed: () => _showQueueBottomSheet(state, notifier),
+                        ),
+                      ],
                     ),
                   ],
                 ),
@@ -2187,9 +2261,18 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> with Ticker
                         ],
                       ),
                     ),
-                    IconButton(
-                      icon: Icon(Icons.tune_rounded, color: textColor, size: 22),
-                      onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (context) => const EqualizerScreen())),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        MusicHapticsQuickButton(
+                          accentColor: accentColor,
+                          idleColor: textColor.withValues(alpha: 0.72),
+                        ),
+                        IconButton(
+                          icon: Icon(Icons.tune_rounded, color: textColor, size: 22),
+                          onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (context) => const EqualizerScreen())),
+                        ),
+                      ],
                     ),
                   ],
                 ),

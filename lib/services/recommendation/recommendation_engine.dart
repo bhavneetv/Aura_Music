@@ -124,22 +124,42 @@ class RecommendationEngine {
       score -= 1000.0; // Heavily penalize year-spam / event-spam tracks
     }
 
-    // ── 2. PREFERRED LANGUAGE & GENRE CONTINUITY (HIGHEST PRIORITY) ──────────
-    final preferredLangs = StorageService.getPreferredLanguages();
-    if (preferredLangs.isNotEmpty) {
-      final matchesPreferred = preferredLangs.any((lang) => _genreMatches(candidateGenre, lang.toUpperCase()));
-      if (matchesPreferred) {
-        score += 600.0; // Enforce preferred language
+    // Penalize spoken-word poems / podcasts / audiobooks unless user is playing one.
+    final currentTitleLower = currentTrack?.title.toLowerCase() ?? '';
+    final spokenWordRegex = RegExp(r'\b(poem|poetry|recitation|audiobook|podcast|story|speech)\b');
+    if (spokenWordRegex.hasMatch(candidateTitle) && !spokenWordRegex.hasMatch(currentTitleLower)) {
+      score -= 1200.0;
+    }
+
+    // ── 2. ACTIVE TRACK LANGUAGE & PREFERRED LANGUAGE CONTINUITY ─────────────
+    // The currently playing song's language takes top priority (e.g., Punjabi stays Punjabi)
+    // so stale onboarding preferences don't switch to English mid-session.
+    final bool hasSpecificTargetLang =
+        targetGenre.isNotEmpty && targetGenre != 'INDIAN' && targetGenre != 'UNKNOWN';
+
+    if (hasSpecificTargetLang) {
+      if (_genreMatches(candidateGenre, targetGenre)) {
+        score += 450.0;
+      } else if (candidateGenre.isNotEmpty &&
+          candidateGenre != 'INDIAN' &&
+          candidateGenre != 'UNKNOWN') {
+        score -= 950.0; // Strictly prevent language switching (e.g. Punjabi -> English poem)
       } else {
-        score -= 800.0; // Heavily penalize non-preferred languages
+        score -= 180.0;
       }
     }
 
-    if (targetGenre.isNotEmpty) {
-      if (_genreMatches(candidateGenre, targetGenre)) {
-        score += 300.0;
-      } else {
-        score -= 350.0;
+    final preferredLangs = StorageService.getPreferredLanguages();
+    if (preferredLangs.isNotEmpty) {
+      final matchesPreferred = preferredLangs.any((lang) => _genreMatches(candidateGenre, lang.toUpperCase()));
+      final targetMatchesPreferred = hasSpecificTargetLang &&
+          preferredLangs.any((lang) => _genreMatches(targetGenre, lang.toUpperCase()));
+      if (!hasSpecificTargetLang || targetMatchesPreferred) {
+        if (matchesPreferred) {
+          score += 500.0;
+        } else {
+          score -= 700.0;
+        }
       }
     }
 

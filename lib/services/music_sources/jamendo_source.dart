@@ -223,6 +223,10 @@ Rules:
         return true;
       }).toList();
 
+      // Filter out conflicting languages even if strict match found nothing.
+      if (filteredTracks.isEmpty) {
+        filteredTracks = allFetched.where((t) => !_isConflictingLanguage(t.genre, lowerGenre)).toList();
+      }
       if (filteredTracks.isEmpty) {
         filteredTracks = allFetched;
       }
@@ -338,29 +342,71 @@ Rules:
     return _getMockFallback();
   }
 
+  bool _isConflictingLanguage(String trackGenre, String targetLangLower) {
+    final g = trackGenre.trim().toLowerCase();
+    if (g.isEmpty || g == 'indian' || g == 'unknown' || g == 'music') return false;
+    const distinctLangs = [
+      'punjabi',
+      'hindi',
+      'english',
+      'haryanvi',
+      'tamil',
+      'telugu',
+      'malayalam',
+      'kannada',
+      'bengali',
+      'marathi',
+      'bhojpuri',
+      'gujarati',
+      'rajasthani',
+    ];
+    String? targetBucket;
+    for (final lang in distinctLangs) {
+      if (targetLangLower.contains(lang) ||
+          (lang == 'hindi' && targetLangLower.contains('bollywood'))) {
+        targetBucket = lang;
+        break;
+      }
+    }
+    if (targetBucket == null) return false;
+
+    for (final lang in distinctLangs) {
+      if (lang == targetBucket) continue;
+      if (g.contains(lang) || (lang == 'hindi' && g.contains('bollywood'))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   @override
   Future<List<Track>> getContextualRecommendations(Track currentTrack) async {
     final genre = currentTrack.genre.trim().toUpperCase();
+    final lowerGenre = genre.toLowerCase();
     final artist = currentTrack.artist.split(',').first.trim();
     final album = currentTrack.album.trim();
 
     final queries = <String>[];
-    if (genre.isNotEmpty) {
-      queries.add(genre);
-      queries.add('$genre songs');
+    if (genre.isNotEmpty && genre != 'INDIAN' && genre != 'UNKNOWN') {
+      if (artist.isNotEmpty && artist != 'Unknown Artist') {
+        queries.add('$artist $lowerGenre songs');
+      }
+      queries.add('top $lowerGenre hits');
+      queries.add('$lowerGenre trending songs');
+    } else {
+      if (artist.isNotEmpty && artist != 'Unknown Artist') {
+        queries.add('$artist songs');
+      }
+      if (album.isNotEmpty && album != 'Single') {
+        queries.add(album);
+      }
     }
-    if (artist.isNotEmpty && artist != 'Unknown Artist') {
-      queries.add(artist);
-    }
-    if (album.isNotEmpty && album != 'Single') {
-      queries.add(album);
-    }
-    if (queries.isEmpty) queries.add('trending');
+    if (queries.isEmpty) queries.add('trending hits');
 
     try {
       final futures = queries.take(3).map((query) async {
         try {
-          final page = math.Random().nextInt(4) + 1;
+          final page = math.Random().nextInt(3) + 1;
           final data = await _fetchFromApi('/search/songs?query=${Uri.encodeComponent(query)}&page=$page');
           if (data != null) return _parseTracks(data);
         } catch (_) {}
@@ -371,6 +417,9 @@ Rules:
       final Map<String, Track> merged = {};
       for (final batch in results) {
         for (final track in batch) {
+          if (lowerGenre.isNotEmpty && _isConflictingLanguage(track.genre, lowerGenre)) {
+            continue;
+          }
           final key = track.title.trim().toLowerCase();
           if (!merged.containsKey(key)) {
             merged[key] = track;
@@ -384,6 +433,9 @@ Rules:
           resolved,
           currentTrack: currentTrack,
         );
+      }
+      if (genre.isNotEmpty && genre != 'INDIAN' && genre != 'UNKNOWN') {
+        return getTracksByGenre(genre);
       }
     } catch (_) {}
 
@@ -447,13 +499,16 @@ Rules:
         final title = _cleanText(rawTitle);
         
         final titleLower = title.toLowerCase();
+        final durationSec = int.tryParse(item['duration']?.toString() ?? '180') ?? 180;
         if (titleLower.contains('happy new year') ||
             titleLower.contains('new year 202') ||
             titleLower.contains('2026 dj') ||
             titleLower.contains('2025 dj') ||
             titleLower.contains('wishing you') ||
-            titleLower.contains('nonstop dj 202')) {
-          continue; // Skip year-spam tracks
+            titleLower.contains('nonstop dj 202') ||
+            RegExp(r'\b(poem|poetry|recitation|audiobook|podcast|ringtone|speech)\b').hasMatch(titleLower) ||
+            durationSec < 50) {
+          continue; // Skip year-spam, spoken-word poems/podcasts, and tiny clips
         }
         
         String artist = 'Unknown Artist';
@@ -481,7 +536,6 @@ Rules:
         }
         album = _cleanText(album);
 
-        final durationSec = int.tryParse(item['duration']?.toString() ?? '180') ?? 180;
         final duration = _formatDuration(durationSec);
 
         String artworkUrl = '';

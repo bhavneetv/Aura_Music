@@ -28,13 +28,13 @@ class AiService {
   }
 
   static const List<String> _groqModels = [
+    'llama-3.3-70b-versatile',
+    'llama-3.1-8b-instant',
     'openai/gpt-oss-20b',
     'groq/compound-mini',
-    'qwen/qwen3.6-27b',
   ];
 
   static const List<String> _geminiModels = [
-    'gemini-3.6-flash',
     'gemini-2.5-flash',
     'gemini-2.0-flash',
     'gemini-1.5-flash',
@@ -44,6 +44,9 @@ class AiService {
   String _cleanResponseText(String rawText) {
     String text = rawText.replaceAll(RegExp(r'<think>[\s\S]*?</think>', caseSensitive: false), '');
     text = text.replaceAll(RegExp(r'<thought>[\s\S]*?</thought>', caseSensitive: false), '');
+    // Handle unclosed reasoning tags if a model output was truncated mid-thought.
+    text = text.replaceAll(RegExp(r'<think>[\s\S]*$', caseSensitive: false), '');
+    text = text.replaceAll(RegExp(r'<thought>[\s\S]*$', caseSensitive: false), '');
     return text.trim();
   }
 
@@ -107,8 +110,8 @@ class AiService {
               'Content-Type': 'application/json',
               'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AuraMusic/1.0',
             },
-            receiveTimeout: const Duration(seconds: 12),
-            sendTimeout: const Duration(seconds: 5),
+            receiveTimeout: const Duration(seconds: 16),
+            sendTimeout: const Duration(seconds: 8),
           ),
           data: {
             'model': model,

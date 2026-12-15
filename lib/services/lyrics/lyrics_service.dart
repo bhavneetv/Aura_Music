@@ -409,32 +409,46 @@ class LyricsService {
     );
   }
 
+  static const String lastLanguageKey = 'lyrics_last_language';
+
   /// Translates lyrics to the requested target language using AiService with local Hive caching.
   Future<String> translateLyrics({
     required String trackId,
+    String? baseTrackId,
     required String lyricsText,
     required String targetLanguage,
   }) async {
     if (lyricsText.trim().isEmpty) return lyricsText;
 
     final cacheKey = 'translated_lyrics_${trackId}_$targetLanguage';
-    final cached = StorageService.getSetting(cacheKey, defaultValue: null);
-    if (cached != null && cached.toString().trim().isNotEmpty) {
-      final cachedStr = cached.toString().trim();
-      final originalClean = lyricsText.trim();
-      final cachedLower = cachedStr.toLowerCase();
-      // DO NOT return cache if it matches original untranslated lyrics or contains prompt leaks
-      if (cachedStr != originalClean &&
-          !cachedLower.contains('understand the source') &&
-          !cachedLower.contains('role:') &&
-          !cachedLower.contains('meaning:') &&
-          !cachedLower.contains('explanation:') &&
-          !cachedLower.contains('summary:') &&
-          !cachedLower.contains('note:') &&
-          !cachedLower.contains('here is the translation') &&
-          !cachedLower.contains('here are the translated')) {
-        return cachedStr;
+    final baseCacheKey = (baseTrackId != null && baseTrackId.isNotEmpty)
+        ? 'translated_lyrics_${baseTrackId}_$targetLanguage'
+        : null;
+
+    String? checkCache(String key) {
+      final cached = StorageService.getSetting(key, defaultValue: null);
+      if (cached != null && cached.toString().trim().isNotEmpty) {
+        final cachedStr = cached.toString().trim();
+        final originalClean = lyricsText.trim();
+        final cachedLower = cachedStr.toLowerCase();
+        if (cachedStr != originalClean &&
+            !cachedLower.contains('understand the source') &&
+            !cachedLower.contains('role:') &&
+            !cachedLower.contains('meaning:') &&
+            !cachedLower.contains('explanation:') &&
+            !cachedLower.contains('summary:') &&
+            !cachedLower.contains('note:') &&
+            !cachedLower.contains('here is the translation') &&
+            !cachedLower.contains('here are the translated')) {
+          return cachedStr;
+        }
       }
+      return null;
+    }
+
+    final hit = checkCache(cacheKey) ?? (baseCacheKey != null ? checkCache(baseCacheKey) : null);
+    if (hit != null) {
+      return hit;
     }
 
     final String languageInstruction = targetLanguage.toLowerCase() == 'hinglish'
@@ -497,6 +511,9 @@ $lyricsText''';
         final resultText = filteredLines.join('\n').trim();
         if (resultText.isNotEmpty && resultText != lyricsText.trim()) {
           await StorageService.saveSetting(cacheKey, resultText);
+          if (baseCacheKey != null) {
+            await StorageService.saveSetting(baseCacheKey, resultText);
+          }
           return resultText;
         }
       }

@@ -104,7 +104,7 @@ class PlatformHapticOutput implements HapticOutputSink {
 
     if (event.type == HapticEventType.transient) {
       final cooldownMs = (!_hasAmplitudeControl && Platform.isAndroid)
-          ? math.max(minTransientIntervalMs, 85)
+          ? math.max(minTransientIntervalMs, 80)
           : minTransientIntervalMs;
       if ((nowMs - _lastTransientDispatchMs) < cooldownMs) {
         return; // Throttle rapid double-hits to protect the motor and preserve ERM gap.
@@ -112,9 +112,12 @@ class PlatformHapticOutput implements HapticOutputSink {
       _lastTransientDispatchMs = nowMs;
       _dispatchTransient(scaledStrength, event.sharpness, event.durationMs);
     } else {
+      final contCooldown = (!_hasAmplitudeControl && Platform.isAndroid)
+          ? math.max(minContinuousIntervalMs, 170)
+          : minContinuousIntervalMs;
       // Never start a continuous hum right on top of a fresh transient kick.
-      if ((nowMs - _lastTransientDispatchMs) < 75 ||
-          (nowMs - _lastContinuousDispatchMs) < minContinuousIntervalMs) {
+      if ((nowMs - _lastTransientDispatchMs) < 85 ||
+          (nowMs - _lastContinuousDispatchMs) < contCooldown) {
         return;
       }
       _lastContinuousDispatchMs = nowMs;
@@ -195,10 +198,10 @@ class PlatformHapticOutput implements HapticOutputSink {
       final crispDuration = durationMs.clamp(16, 32);
       Vibration.vibrate(duration: crispDuration, amplitude: amplitude);
     } else {
-      // Timed-output / ERM motors without amplitude control need ~28–54 ms to spin up
+      // Timed-output / ERM motors without amplitude control need ~30–56 ms to spin up
       // and feel crisp without being invisible or rattling.
       if (strength >= 0.12) {
-        final ermDuration = (28 + (strength * 26)).round().clamp(28, 54);
+        final ermDuration = (30 + (strength * 26)).round().clamp(30, 56);
         _channel.invokeMethod<bool>('playOneShotMedia', <String, dynamic>{
           'durationMs': ermDuration,
           'amplitude': -1,

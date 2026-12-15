@@ -1148,6 +1148,15 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
         excludeIds: existingTitles,
       );
 
+      if (ranked.isEmpty && recommendations.isNotEmpty) {
+        // Relax history exclusion while keeping strict current-track language/genre affinity.
+        ranked = RecommendationEngine.instance.rankRecommendations(
+          recommendations,
+          currentTrack: state.currentTrack,
+          excludeIds: currentQueueTitles,
+        );
+      }
+
       if (ranked.isEmpty) {
         final freshBatch = await source.getDynamicRecommendations();
         ranked = RecommendationEngine.instance.rankRecommendations(
@@ -1155,13 +1164,13 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
           currentTrack: state.currentTrack,
           excludeIds: existingTitles,
         );
-        
+
         if (ranked.isEmpty) {
-           ranked = RecommendationEngine.instance.rankRecommendations(
-             freshBatch.isNotEmpty ? freshBatch : recommendations,
-             currentTrack: state.currentTrack,
-             excludeIds: currentQueueTitles,
-           );
+          ranked = RecommendationEngine.instance.rankRecommendations(
+            freshBatch.isNotEmpty ? freshBatch : recommendations,
+            currentTrack: state.currentTrack,
+            excludeIds: currentQueueTitles,
+          );
         }
       }
 

@@ -379,7 +379,9 @@ class _StatusPill extends StatelessWidget {
   }
 }
 
-/// Compact header button for NowPlayingScreen to toggle/tune Music Haptics.
+/// Compact header button for NowPlayingScreen:
+/// - Tap: immediately toggles Music Haptics ON / OFF
+/// - Long-press: opens tuning sheet (intensity, sensitivity, Bluetooth offset)
 class MusicHapticsQuickButton extends ConsumerWidget {
   const MusicHapticsQuickButton({
     super.key,
@@ -393,26 +395,78 @@ class MusicHapticsQuickButton extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final settings = ref.watch(hapticSettingsProvider);
+    final notifier = ref.read(hapticSettingsProvider.notifier);
     final status = ref.watch(musicHapticsStatusProvider).value;
     final isAnalyzing = settings.enabled && status?.status == HapticTrackStatus.analyzing;
 
-    return IconButton(
-      tooltip: settings.enabled ? 'Music Haptics (tap to tune)' : 'Enable Music Haptics',
-      onPressed: () => showMusicHapticsBottomSheet(context, accentColor),
-      icon: isAnalyzing
-          ? SizedBox(
-              width: 19,
-              height: 19,
-              child: CircularProgressIndicator(
-                strokeWidth: 2,
-                valueColor: AlwaysStoppedAnimation<Color>(accentColor),
+    return Tooltip(
+      message: settings.enabled
+          ? 'Music Haptics On (tap to turn off, hold to tune)'
+          : 'Music Haptics Off (tap to turn on)',
+      child: InkWell(
+        borderRadius: BorderRadius.circular(18),
+        onTap: () async {
+          final nextEnabled = !settings.enabled;
+          await notifier.setEnabled(nextEnabled);
+          if (nextEnabled) {
+            final preview = PlatformHapticOutput();
+            await preview.init();
+            await preview.prepare();
+            preview.playEvent(
+              const HapticEvent(
+                timeMs: 0,
+                intensity: 0.72,
+                durationMs: 24,
+                type: HapticEventType.transient,
+                sharpness: 0.24,
               ),
-            )
-          : Icon(
-              Icons.multitrack_audio_rounded,
-              color: settings.enabled ? accentColor : idleColor,
-              size: 22,
-            ),
+              userIntensity: settings.intensity,
+            );
+          }
+          if (context.mounted) {
+            ScaffoldMessenger.of(context)
+              ..hideCurrentSnackBar()
+              ..showSnackBar(
+                SnackBar(
+                  content: Text(
+                    nextEnabled
+                        ? 'Music Haptics ON · Hold icon to tune'
+                        : 'Music Haptics OFF',
+                  ),
+                  duration: const Duration(seconds: 1),
+                  behavior: SnackBarBehavior.floating,
+                ),
+              );
+          }
+        },
+        onLongPress: () => showMusicHapticsBottomSheet(context, accentColor),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+          decoration: BoxDecoration(
+            color: settings.enabled
+                ? accentColor.withValues(alpha: 0.18)
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(14),
+            border: settings.enabled
+                ? Border.all(color: accentColor.withValues(alpha: 0.4), width: 1)
+                : null,
+          ),
+          child: isAnalyzing
+              ? SizedBox(
+                  width: 17,
+                  height: 17,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    valueColor: AlwaysStoppedAnimation<Color>(accentColor),
+                  ),
+                )
+              : Icon(
+                  Icons.multitrack_audio_rounded,
+                  color: settings.enabled ? accentColor : idleColor,
+                  size: 19,
+                ),
+        ),
+      ),
     );
   }
 }

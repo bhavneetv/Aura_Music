@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
+import '../lyrics/lyrics_service.dart';
 import '../storage/storage_service.dart';
 import 'ai_service.dart';
 
@@ -27,6 +28,8 @@ class SongSummary {
   final String culturalNotes;
   final String language;
   final List<LyricLineExplanation> lineByLineExplanations;
+  final bool isFallback;
+  final bool hasLyricsContext;
 
   SongSummary({
     required this.theme,
@@ -35,6 +38,8 @@ class SongSummary {
     this.culturalNotes = '',
     this.language = 'English',
     this.lineByLineExplanations = const [],
+    this.isFallback = false,
+    this.hasLyricsContext = false,
   });
 
   Map<String, dynamic> toJson() => {
@@ -44,6 +49,8 @@ class SongSummary {
     'culturalNotes': culturalNotes,
     'language': language,
     'lineByLineExplanations': lineByLineExplanations.map((e) => e.toJson()).toList(),
+    'isFallback': isFallback,
+    'hasLyricsContext': hasLyricsContext,
     'generatedAt': DateTime.now().toIso8601String(),
   };
 
@@ -56,6 +63,8 @@ class SongSummary {
     lineByLineExplanations: json['lineByLineExplanations'] != null && json['lineByLineExplanations'] is List
         ? (json['lineByLineExplanations'] as List).map((e) => LyricLineExplanation.fromJson(Map<String, dynamic>.from(e as Map))).toList()
         : [],
+    isFallback: json['isFallback'] == true,
+    hasLyricsContext: json['hasLyricsContext'] == true,
   );
 }
 
@@ -63,7 +72,26 @@ class SongSummaryService {
   static final SongSummaryService instance = SongSummaryService._internal();
   SongSummaryService._internal();
 
-  /// Get song summary — returns cached version if available, otherwise generates via AiService
+  bool _isPoisonedFallback(SongSummary s) {
+    if (s.isFallback) return true;
+    final themeLower = s.theme.toLowerCase();
+    if (themeLower.contains('musical release by ') &&
+        themeLower.contains('emotive vocal delivery')) {
+      return true;
+    }
+    if (s.lineByLineExplanations.any((e) {
+      final exp = e.explanation.toLowerCase();
+      return exp.contains('now the author expresses the main message') ||
+          exp.contains('author conveys emotional narrative') ||
+          exp.contains('sets the scene, introducing the central mood');
+    })) {
+      return true;
+    }
+    return false;
+  }
+
+  /// Get song summary — returns cached AI version if available, otherwise fetches lyrics
+  /// if missing and generates via AiService. Never caches fallback placeholder summaries.
   Future<SongSummary> getSummary({
     required String trackId,
     required String title,
@@ -73,9 +101,8 @@ class SongSummaryService {
     String? lyricsText,
     bool forceRefresh = false,
   }) async {
-    // Read user's summary language preference ('en' -> English, 'hi' -> Hindi, 'hinglish' -> Hinglish)
     final langCode = (StorageService.getSetting('summary_language', defaultValue: 'en') as String).toLowerCase();
-    
+
     String summaryLangName = 'English';
     if (langCode == 'hi' || langCode == 'hindi') {
       summaryLangName = 'Hindi';
@@ -83,14 +110,37 @@ class SongSummaryService {
       summaryLangName = 'Hinglish (Casual conversational mix of Hindi and English written in Latin/English script, e.g., "Iss song mein singer apne heartbreak and feelings express kar raha hai...")';
     }
 
+    // Ensure we have real lyrics before calling AI so summaries are accurate, not guessed.
+    String? resolvedLyrics = lyricsText?.trim();
+    if ((resolvedLyrics == null || resolvedLyrics.isEmpty) && trackId.isNotEmpty) {
+      try {
+        final lyricsRes = await LyricsService.instance
+            .fetchLyrics(
+              trackId: trackId,
+              title: title,
+              artist: artist,
+              album: album,
+              durationStr: '',
+            )
+            .timeout(const Duration(seconds: 4));
+        if (lyricsRes.synced != null && lyricsRes.synced!.isNotEmpty) {
+          resolvedLyrics = lyricsRes.synced!.map((l) => l.text).join('\n');
+        } else if (lyricsRes.plain != null && lyricsRes.plain!.trim().isNotEmpty) {
+          resolvedLyrics = lyricsRes.plain!.trim();
+        }
+      } catch (_) {}
+    }
+    final hasLyrics = resolvedLyrics != null && resolvedLyrics.isNotEmpty;
     final cacheKey = '${trackId}_$langCode';
 
-    // Check cache first
     if (!forceRefresh) {
       final cached = StorageService.getSongSummary(cacheKey);
       if (cached != null) {
         final parsed = SongSummary.fromJson(cached);
-        if (parsed.theme.isNotEmpty) {
+        // Re-generate if cached item was an old fallback or was generated without lyrics
+        // when real lyrics are now available.
+        final shouldUpgradeWithLyrics = hasLyrics && !parsed.hasLyricsContext;
+        if (parsed.theme.isNotEmpty && !_isPoisonedFallback(parsed) && !shouldUpgradeWithLyrics) {
           return parsed;
         }
       }
@@ -102,11 +152,11 @@ class SongSummaryService {
         artist: artist,
         album: album,
         genre: genre,
-        lyricsText: lyricsText,
+        lyricsText: resolvedLyrics,
         outputLanguage: summaryLangName,
       );
 
-      if (summary != null && summary.theme.isNotEmpty) {
+      if (summary != null && summary.theme.isNotEmpty && !summary.isFallback) {
         await StorageService.saveSongSummary(cacheKey, summary.toJson());
         return summary;
       }
@@ -114,19 +164,17 @@ class SongSummaryService {
       debugPrint('[SongSummaryService] AI generation failed: $e');
     }
 
-    // Metadata-based fallback
-    final fallback = _generateMetadataFallback(
+    // Never persist metadata fallbacks into Hive so retry/next open can succeed with AI.
+    return _generateMetadataFallback(
       title: title,
       artist: artist,
       album: album,
       genre: genre,
       language: summaryLangName,
     );
-    await StorageService.saveSongSummary(cacheKey, fallback.toJson());
-    return fallback;
   }
 
-  /// Generate AI summary using unified AiService (Groq -> Gemini 2.5 Flash fallback)
+  /// Generate AI summary using unified AiService (Groq -> Gemini fallback)
   Future<SongSummary?> _generateAISummary({
     required String title,
     required String artist,
@@ -135,52 +183,67 @@ class SongSummaryService {
     String? lyricsText,
     required String outputLanguage,
   }) async {
-    String lyricsBlock = '';
-    if (lyricsText != null && lyricsText.trim().isNotEmpty) {
-      lyricsBlock = '\nFULL LYRICS OF THE SONG:\n$lyricsText\n';
-    }
+    final hasLyrics = lyricsText != null && lyricsText.trim().isNotEmpty;
+    final String lyricsBlock = hasLyrics
+        ? '\nFULL LYRICS OF THE SONG:\n$lyricsText\n'
+        : '\n(No lyric text was found locally. Summarize ONLY based on verified knowledge of "$title" by $artist; do NOT invent fake lyrics or unrelated story details. If you do not recognize the exact song lyrics, focus accurately on its artist style, album/film context, and mood.)\n';
 
     final prompt = '''You are a master music critic and cultural storyteller.
 Analyze the song "$title" by $artist (Album: "$album", Genre/Language: "$genre").
 $lyricsBlock
-Provide a comprehensive, complete narrative summary of the ENTIRE song from beginning to end in $outputLanguage.
+Provide an accurate narrative summary of the song in $outputLanguage.
 
 CRITICAL INSTRUCTIONS:
-- Explain the FULL story of the song from the opening verses through the middle build-up to the climax and conclusion. Do NOT summarize only half the song or stop mid-way!
-- Provide a detailed 5-8 sentence complete narrative summary covering all parts and emotional shifts of the full lyrics.
-- Explain what the artist/singer is communicating to the listener across the whole track.
-- If language is Hinglish, write the entire response in casual Hinglish (Hindi written in Roman/English script like: "Iss song mein singer apni feelings and journey explain kar raha hai...").
+- Base your summary strictly on the provided lyrics (if given) and real facts about this song. Never invent fake plotlines or unrelated stories.
+- Cover the progression from opening to chorus and ending in 4-6 clear, natural sentences.
+- Do NOT output narrator meta-phrases like "the narrator said that" or "now the author expresses". Write naturally about what the song is about.
+- If language is Hinglish, write naturally in casual Hinglish (Hindi in Latin/English script).
 
-Provide:
-1. **Theme**: Full complete narrative summary covering the entire song's story, verses, chorus, and ending (5-8 detailed sentences).
-2. **Emotions**: 4-6 specific emotional progression tones across the song (e.g. Nostalgic, Melancholic, Passionate, Triumphant).
-3. **Message**: Deep core philosophy or message of the full song (2-3 sentences).
-4. **Cultural Notes**: Cinematic context, lyrical metaphors, album, or musical style notes (2 sentences).
-
-Format your response EXACTLY as:
-THEME: [your full complete 5-8 sentence narrative summary of the entire song]
-EMOTIONS: [comma-separated emotions list]
-MESSAGE: [your deep message text]
-CULTURAL: [cultural/cinematic context]''';
+Format your response EXACTLY with these 4 headers (no extra intro/outro):
+THEME: [4-6 sentence summary of the song]
+EMOTIONS: [3-5 comma-separated emotion tags]
+MESSAGE: [1-2 sentence core message]
+CULTURAL: [1-2 sentence musical/cultural context]''';
 
     final (text, _) = await AiService.instance.generate(prompt);
-    return _parseAIResponse(text, outputLanguage);
+    return _parseAIResponse(text, outputLanguage, hasLyricsContext: hasLyrics);
   }
 
   /// Parse structured AI response into SongSummary
-  SongSummary? _parseAIResponse(String text, String language) {
+  SongSummary? _parseAIResponse(
+    String text,
+    String language, {
+    bool hasLyricsContext = false,
+  }) {
     if (text.trim().isEmpty) return null;
 
-    final cleanText = text.replaceAll('**', '').replaceAll('##', '');
+    final cleanText = text
+        .replaceAll('**', '')
+        .replaceAll('##', '')
+        .replaceAll(RegExp(r'^\s*\d+\.\s*', multiLine: true), '')
+        .trim();
+
     String theme = '';
     String emotions = '';
     String message = '';
     String cultural = '';
 
-    final themeMatch = RegExp(r'THEME:\s*([\s\S]*?)(?=EMOTIONS:|MESSAGE:|CULTURAL:|$)', caseSensitive: false).firstMatch(cleanText);
-    final emotionsMatch = RegExp(r'EMOTIONS:\s*([\s\S]*?)(?=MESSAGE:|CULTURAL:|THEME:|$)', caseSensitive: false).firstMatch(cleanText);
-    final messageMatch = RegExp(r'MESSAGE:\s*([\s\S]*?)(?=CULTURAL:|THEME:|EMOTIONS:|$)', caseSensitive: false).firstMatch(cleanText);
-    final culturalMatch = RegExp(r'CULTURAL:\s*([\s\S]*?)(?=$)', caseSensitive: false).firstMatch(cleanText);
+    final themeMatch = RegExp(
+      r'(?:THEME|SUMMARY)\s*[:\-]\s*([\s\S]*?)(?=(?:EMOTIONS|MESSAGE|CULTURAL)\s*[:\-]|$)',
+      caseSensitive: false,
+    ).firstMatch(cleanText);
+    final emotionsMatch = RegExp(
+      r'EMOTIONS\s*[:\-]\s*([\s\S]*?)(?=(?:MESSAGE|CULTURAL|THEME)\s*[:\-]|$)',
+      caseSensitive: false,
+    ).firstMatch(cleanText);
+    final messageMatch = RegExp(
+      r'MESSAGE\s*[:\-]\s*([\s\S]*?)(?=(?:CULTURAL|THEME|EMOTIONS)\s*[:\-]|$)',
+      caseSensitive: false,
+    ).firstMatch(cleanText);
+    final culturalMatch = RegExp(
+      r'CULTURAL(?:\s*NOTES)?\s*[:\-]\s*([\s\S]*?)(?=$)',
+      caseSensitive: false,
+    ).firstMatch(cleanText);
 
     if (themeMatch != null) theme = themeMatch.group(1)?.trim() ?? '';
     if (emotionsMatch != null) emotions = emotionsMatch.group(1)?.trim() ?? '';
@@ -190,11 +253,10 @@ CULTURAL: [cultural/cinematic context]''';
     if (cultural.toLowerCase() == 'none') cultural = '';
 
     if (theme.isEmpty) {
-      theme = cleanText.length > 250 ? '${cleanText.substring(0, 250)}...' : cleanText;
+      theme = cleanText;
     }
 
-    if (emotions.isEmpty) emotions = 'Melody, Passion, Rhythm, Storytelling';
-    if (message.isEmpty) message = 'Reflects the core musical theme and emotional narrative of the track.';
+    if (theme.isEmpty) return null;
 
     return SongSummary(
       theme: theme,
@@ -202,6 +264,8 @@ CULTURAL: [cultural/cinematic context]''';
       message: message,
       culturalNotes: cultural,
       language: language,
+      hasLyricsContext: hasLyricsContext,
+      isFallback: false,
     );
   }
 
@@ -212,57 +276,16 @@ CULTURAL: [cultural/cinematic context]''';
     required String genre,
     String language = 'English',
   }) {
-    final genreUpper = genre.toUpperCase();
     final artistClean = artist.split(',').first.trim();
-
-    String theme = '"$title" is an expressive $genre musical release by $artistClean';
-    if (album.isNotEmpty && album != 'Single') {
-      theme += ' from the album "$album"';
-    }
-    theme += '. The track captures the essence of $genre musical storytelling with emotive vocal delivery.';
-
-    String emotions = 'Melody, Emotion, Passion, Rhythm';
-    String message = 'Reflects on the personal storytelling and feelings embedded within "$title".';
-    String cultural = '';
-
-    if (language.toLowerCase().contains('hinglish')) {
-      theme = '"$title" ek expressive $genre release hai by $artistClean. Iss song mein artist ne deep emotions and story express ki hai.';
-      emotions = 'Melody, Emotion, Passion, Beats';
-      message = 'Is song ka main message heart-touching emotional experience share karna hai.';
-    } else if (genreUpper.contains('PUNJABI') || genreUpper.contains('BHANGRA')) {
-      theme = '"$title" brings vibrant Punjabi folk energy and modern beat production by $artistClean.';
-      emotions = 'High Energy, Celebration, Cultural Expression, Passion';
-      message = 'Embrace life with upbeat rhythms and festive expression in "$title".';
-      cultural = 'Features traditional Punjabi folk phrasing combined with urban basslines.';
-    } else if (genreUpper.contains('HINDI') || genreUpper.contains('BOLLYWOOD')) {
-      theme = '"$title" delivers a soulful melody with emotive vocal performance by $artistClean.';
-      emotions = 'Love, Nostalgia, Emotional Depth, Romance';
-      message = 'Reflects on deep personal relationships and poignant romantic storytelling in "$title".';
-      cultural = 'Employs classic Indian cinematic arrangements with modern orchestral production.';
-    }
-
-    final List<LyricLineExplanation> lines = [
-      LyricLineExplanation(
-        line: 'Opening verse of "$title"',
-        explanation: 'Here $artistClean sets the scene, introducing the central mood and emotional atmosphere of the song.',
-      ),
-      LyricLineExplanation(
-        line: 'Melodic progression in "$title"',
-        explanation: 'In this section, the singer conveys deep feelings of $emotions, building towards the core story.',
-      ),
-      LyricLineExplanation(
-        line: 'Chorus / Core Refrain',
-        explanation: 'Now the author expresses the main message of the track, telling us how love, life, and personal passion intertwine.',
-      ),
-    ];
-
     return SongSummary(
-      theme: theme,
-      emotions: emotions,
-      message: message,
-      culturalNotes: cultural,
+      theme: 'Could not reach AI summary for "$title" by $artistClean right now.',
+      emotions: '',
+      message: 'Tap refresh to try generating the AI summary again.',
+      culturalNotes: album.isNotEmpty && album != 'Single' ? 'Album: $album' : '',
       language: language,
-      lineByLineExplanations: lines,
+      lineByLineExplanations: const [],
+      isFallback: true,
+      hasLyricsContext: false,
     );
   }
 

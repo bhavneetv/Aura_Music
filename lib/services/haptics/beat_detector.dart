@@ -100,29 +100,35 @@ class BeatDetector {
       final frame = frames[i];
       final energy = frame.bassEnergy;
 
-      // Symmetric local rolling window around frame `i` (offline pre-analysis advantage:
-      // non-causal context prevents trailing beat energy from masking soft kicks).
+      // Symmetric local rolling window around frame `i`.
+      // Blending the 40th-percentile baseline with the rolling mean keeps steady
+      // 4-on-the-floor kick/dhol grooves from inflating the baseline and masking beats.
       final winStart = math.max(0, i - halfWindowFrames);
       final winEnd = math.min(frames.length - 1, i + halfWindowFrames);
 
       double sum = 0.0;
       double sumSq = 0.0;
       final count = winEnd - winStart + 1;
+      final windowVals = List<double>.filled(count, 0.0);
       for (int j = winStart; j <= winEnd; j++) {
         final e = frames[j].bassEnergy;
+        windowVals[j - winStart] = e;
         sum += e;
         sumSq += e * e;
       }
+      windowVals.sort();
+      final lowerMedian = windowVals[((count - 1) * 0.40).round()];
       final rollingMean = sum / count;
+      final baseline = (0.60 * lowerMedian) + (0.40 * rollingMean);
       final variance = math.max(0.0, (sumSq / count) - (rollingMean * rollingMean));
       final stdDev = math.sqrt(variance);
 
-      // Adaptive gate combines multiplicative contrast with local variance margin.
+      // Adaptive gate combines multiplicative contrast over the baseline with local variance margin.
       final adaptiveThreshold = math.max(
         noiseFloorEnergy,
         math.max(
-          rollingMean * thresholdMultiplier,
-          rollingMean + (0.65 * stdDev),
+          baseline * thresholdMultiplier,
+          baseline + (0.45 * stdDev),
         ),
       );
 

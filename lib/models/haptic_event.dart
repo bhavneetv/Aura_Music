@@ -67,7 +67,7 @@ class HapticEvent {
 
 /// Pre-computed haptic timeline cached per track ID.
 class HapticTimeline {
-  static const int currentSchemaVersion = 1;
+  static const int currentSchemaVersion = 2;
 
   final int version;
   final String trackId;
