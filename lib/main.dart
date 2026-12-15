@@ -83,11 +83,38 @@ void main() async {
   );
 }
 
-class MyApp extends ConsumerWidget {
+class MyApp extends ConsumerStatefulWidget {
   const MyApp({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<MyApp> createState() => _MyAppState();
+}
+
+class _MyAppState extends ConsumerState<MyApp> with WidgetsBindingObserver {
+  bool _isForeground = true;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final fg = state == AppLifecycleState.resumed || state == AppLifecycleState.inactive;
+    if (fg != _isForeground && mounted) {
+      setState(() => _isForeground = fg);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
     // Keep Music Haptics coordinator active for the app lifetime.
     ref.watch(musicHapticsCoordinatorProvider);
     final themeMode = ref.watch(themeModeProvider);
@@ -121,9 +148,12 @@ class MyApp extends ConsumerWidget {
             minScaleFactor: 0.85,
             maxScaleFactor: 1.15,
           );
-          return MediaQuery(
-            data: mediaQuery.copyWith(textScaler: clampedScaler),
-            child: child ?? const SizedBox.shrink(),
+          return TickerMode(
+            enabled: _isForeground,
+            child: MediaQuery(
+              data: mediaQuery.copyWith(textScaler: clampedScaler),
+              child: child ?? const SizedBox.shrink(),
+            ),
           );
         },
       ),

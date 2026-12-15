@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
@@ -310,16 +311,24 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
     final savedGapless = StorageService.getSetting('gapless_playback', defaultValue: true) as bool;
     final savedSpeed = StorageService.getSetting('playback_speed', defaultValue: 1.0) as double;
 
+    DateTime lastPosSave = DateTime.fromMillisecondsSinceEpoch(0);
+
     // 1. Listen to position changes
     _posSub = _handler.activePositionStream.listen((pos) {
       final dur = state.totalDuration;
-      final double progress = dur.inMilliseconds > 0
-          ? (pos.inMilliseconds / dur.inMilliseconds).clamp(0.0, 1.0)
-          : 0.0;
-      state = state.copyWith(
-        currentPosition: pos,
-        progress: progress,
-      );
+      final lifecycle = WidgetsBinding.instance.lifecycleState;
+      final isForeground = lifecycle == null || lifecycle == AppLifecycleState.resumed;
+
+      // Avoid rebuilding the entire Riverpod UI tree 5x/sec while backgrounded on iOS/Android.
+      if (isForeground) {
+        final double progress = dur.inMilliseconds > 0
+            ? (pos.inMilliseconds / dur.inMilliseconds).clamp(0.0, 1.0)
+            : 0.0;
+        state = state.copyWith(
+          currentPosition: pos,
+          progress: progress,
+        );
+      }
 
       // Notify multi-device sync host position beacon
       try {
@@ -335,9 +344,13 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
         }
       } catch (_) {}
       
-      // Save play position periodically in Hive
+      // Save play position periodically in Hive (throttled to every 5s to prevent disk/CPU wakeups)
       if (state.currentTrack != null) {
-        StorageService.saveSetting('playback_pos_${state.currentTrack!.id}', pos.inMilliseconds);
+        final now = DateTime.now();
+        if (now.difference(lastPosSave).inSeconds >= 5) {
+          lastPosSave = now;
+          StorageService.saveSetting('playback_pos_${state.currentTrack!.id}', pos.inMilliseconds);
+        }
         StatsService.instance.onPlaybackProgress(state.currentTrack!, pos, dur);
       }
 
