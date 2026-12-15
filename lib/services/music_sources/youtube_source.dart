@@ -88,10 +88,23 @@ class YouTubeSource implements MusicSource {
     }
 
     print('[AURA-YT] Searching YouTube for: "$trimmed"');
+
+    // Primary strategy: fast InnerTube WEB search (~300ms, avoids HTML scraping timeouts)
+    try {
+      final innerTubeTracks = await _searchInnerTube(trimmed, genreOverride: genreOverride);
+      if (innerTubeTracks.isNotEmpty) {
+        print('[AURA-YT] InnerTube search found ${innerTubeTracks.length} tracks for: "$trimmed"');
+        return innerTubeTracks;
+      }
+    } catch (e) {
+      print('[AURA-YT] InnerTube search notice for "$trimmed": $e');
+    }
+
+    // Secondary fallback: youtube_explode_dart HTML search
     try {
       final searchResults = await _yt.search
           .search(trimmed)
-          .timeout(const Duration(seconds: 8));
+          .timeout(const Duration(seconds: 6));
 
       final tracks = <Track>[];
       for (final video in searchResults) {
@@ -104,12 +117,96 @@ class YouTubeSource implements MusicSource {
         }
       }
 
-      print('[AURA-YT] Search found ${tracks.length} music tracks for: "$trimmed"');
+      print('[AURA-YT] Fallback search found ${tracks.length} music tracks for: "$trimmed"');
       return tracks;
     } catch (e) {
       print('[AURA-YT] Search error for "$trimmed": $e');
       return [];
     }
+  }
+
+  Future<List<Track>> _searchInnerTube(String query, {String? genreOverride}) async {
+    final dio = Dio(BaseOptions(
+      connectTimeout: const Duration(seconds: 5),
+      receiveTimeout: const Duration(seconds: 5),
+    ));
+    final response = await dio.post(
+      'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
+      data: {
+        'context': {
+          'client': {
+            'clientName': 'WEB',
+            'clientVersion': '2.20250312.04.00',
+            'hl': 'en',
+            'gl': 'IN',
+          }
+        },
+        'query': query,
+      },
+      options: Options(headers: const {'Content-Type': 'application/json'}),
+    );
+    if (response.statusCode != 200 || response.data is! Map) return [];
+
+    final contents = response.data['contents']?['twoColumnSearchResultsRenderer']
+            ?['primaryContents']?['sectionListRenderer']?['contents'] as List? ??
+        [];
+    final tracks = <Track>[];
+    final seenIds = <String>{};
+    final queryLower = query.toLowerCase();
+
+    for (final sec in contents) {
+      final items = sec?['itemSectionRenderer']?['contents'] as List? ?? [];
+      for (final item in items) {
+        final vr = item?['videoRenderer'];
+        if (vr is! Map) continue;
+        final videoId = vr['videoId']?.toString() ?? '';
+        if (videoId.isEmpty || !seenIds.add(videoId)) continue;
+
+        final titleRuns = vr['title']?['runs'] as List?;
+        final rawTitle = titleRuns?.map((r) => r['text']?.toString() ?? '').join() ?? '';
+        final ownerRuns = vr['ownerText']?['runs'] as List?;
+        final author = ownerRuns?.map((r) => r['text']?.toString() ?? '').join() ?? 'YouTube';
+        final lengthText = vr['lengthText']?['simpleText']?.toString() ?? '';
+        if (rawTitle.isEmpty || lengthText.isEmpty) continue; // skip live streams/channels
+
+        final durationSec = _parseDurationText(lengthText);
+        if (durationSec != null && (durationSec < 45 || durationSec > 900)) continue;
+
+        final titleLower = rawTitle.toLowerCase();
+        bool blacklisted = false;
+        for (final kw in _blacklistedKeywords) {
+          if (titleLower.contains(kw) && !queryLower.contains(kw)) {
+            blacklisted = true;
+            break;
+          }
+        }
+        if (blacklisted) continue;
+
+        final parsed = _parseTitleAndArtist(rawTitle, author);
+        tracks.add(Track(
+          id: 'yt_$videoId',
+          title: parsed.title,
+          artist: parsed.artist,
+          album: 'YouTube',
+          duration: durationSec != null ? _formatDuration(durationSec) : '3:30',
+          artworkUrl: 'https://i.ytimg.com/vi/$videoId/hqdefault.jpg',
+          audioUrl: '',
+          genre: (genreOverride != null && genreOverride.isNotEmpty) ? genreOverride : 'YouTube',
+          source: 'youtube',
+          youtubeVideoId: videoId,
+        ));
+        if (tracks.length >= 25) return tracks;
+      }
+    }
+    return tracks;
+  }
+
+  int? _parseDurationText(String text) {
+    final parts = text.trim().split(':').map(int.tryParse).toList();
+    if (parts.any((p) => p == null)) return null;
+    if (parts.length == 2) return (parts[0]! * 60) + parts[1]!;
+    if (parts.length == 3) return (parts[0]! * 3600) + (parts[1]! * 60) + parts[2]!;
+    return null;
   }
 
   Future<List<Track>> _searchTracksWeb(String query, {String? genreOverride}) async {
@@ -254,32 +351,7 @@ class YouTubeSource implements MusicSource {
       return await searchTracks(query, genreOverride: genreOverride);
     }
     try {
-      // If we have a YouTube video ID, try related videos first
-      final videoIdStr = currentTrack.youtubeVideoId ?? _extractVideoIdFromTrackId(currentTrack.id);
-      if (videoIdStr != null && videoIdStr.isNotEmpty) {
-        try {
-          final video = await _yt.videos.get(VideoId(videoIdStr)).timeout(const Duration(seconds: 5));
-          final related = await _yt.videos.getRelatedVideos(video).timeout(const Duration(seconds: 6));
-          if (related != null && related.isNotEmpty) {
-            final tracks = <Track>[];
-            for (final rel in related) {
-              if (_shouldSkipVideo(rel, '')) continue;
-              final t = _videoToTrack(rel, genreOverride: genreOverride);
-              if (t != null) {
-                tracks.add(t);
-                if (tracks.length >= 15) break;
-              }
-            }
-            if (tracks.isNotEmpty) {
-              return tracks;
-            }
-          }
-        } catch (e) {
-          print('[AURA-YT] Related videos lookup failed: $e');
-        }
-      }
-
-      // Fallback: search by artist & language/genre preserving active track language
+      // Search by artist & language/genre preserving active track language (~300ms via InnerTube).
       final query = artist.isNotEmpty && artist != 'Unknown Artist'
           ? (hasLang ? '$artist $cleanGenre songs' : '$artist latest songs')
           : (hasLang ? 'latest $cleanGenre hits' : '${currentTrack.title} similar songs');
@@ -349,43 +421,138 @@ class YouTubeSource implements MusicSource {
     _streamCache.clear();
   }
 
-  Future<String?> _fetchStreamWithRetry(String videoIdStr, {int retryCount = 1, Track? track}) async {
+  static const String _iosInnerTubeUa =
+      'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
+
+  Future<String?> _fetchStreamInnerTubeIos(String videoIdStr) async {
+    final dio = Dio(BaseOptions(
+      connectTimeout: const Duration(seconds: 5),
+      receiveTimeout: const Duration(seconds: 5),
+      validateStatus: (_) => true,
+    ));
+
+    try {
+      final res = await dio.post(
+        'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+        data: {
+          'context': {
+            'client': {
+              'clientName': 'IOS',
+              'clientVersion': '20.10.4',
+              'deviceMake': 'Apple',
+              'deviceModel': 'iPhone16,2',
+              'userAgent': _iosInnerTubeUa,
+              'hl': 'en',
+              'gl': 'US',
+              'osName': 'iOS',
+              'osVersion': '18.3.2.22D82',
+            }
+          },
+          'videoId': videoIdStr,
+          'contentCheckOk': true,
+          'racyCheckOk': true,
+        },
+        options: Options(headers: const {
+          'User-Agent': _iosInnerTubeUa,
+          'Content-Type': 'application/json',
+        }),
+      );
+
+      if (res.statusCode != 200 || res.data is! Map) return null;
+      final data = res.data as Map;
+      final status = data['playabilityStatus']?['status']?.toString();
+      if (status != 'OK') {
+        print('[AURA-YT] InnerTube IOS playability=$status for $videoIdStr');
+        return null;
+      }
+
+      final sd = data['streamingData'] as Map?;
+      if (sd == null) return null;
+      final adaptive = (sd['adaptiveFormats'] as List? ?? []).whereType<Map>().toList();
+      final muxed = (sd['formats'] as List? ?? []).whereType<Map>().toList();
+
+      final candidates = <Map>[];
+      // Prefer itag 140 (128kbps AAC-LC in audio/mp4 — playable on Android & iOS)
+      final itag140 = adaptive.where((f) => f['itag'] == 140).firstOrNull;
+      if (itag140 != null) candidates.add(itag140);
+      // Other audio/mp4 streams
+      candidates.addAll(
+        adaptive.where((f) {
+          final mime = f['mimeType']?.toString().toLowerCase() ?? '';
+          return f['itag'] != 140 && mime.startsWith('audio/mp4');
+        }),
+      );
+      // Progressive itag 18 muxed MP4
+      final itag18 = muxed.where((f) => f['itag'] == 18).firstOrNull;
+      if (itag18 != null) candidates.add(itag18);
+      // Last-resort Opus WebM audio
+      candidates.addAll(
+        adaptive.where((f) {
+          final mime = f['mimeType']?.toString().toLowerCase() ?? '';
+          return mime.startsWith('audio/webm');
+        }),
+      );
+
+      for (final f in candidates) {
+        final streamUrl = f['url']?.toString();
+        if (streamUrl == null || streamUrl.isEmpty) continue;
+        // Verify with bounded byte-range probe (googlevideo blocks plain/open-ended GET with 403)
+        final probe = await dio.get(
+          streamUrl,
+          options: Options(
+            responseType: ResponseType.bytes,
+            headers: const {'Range': 'bytes=0-64'},
+          ),
+        );
+        if (probe.statusCode == 200 || probe.statusCode == 206) {
+          _streamCache[videoIdStr] = _CachedStream(
+            url: streamUrl,
+            expiry: DateTime.now().add(const Duration(minutes: 30)),
+          );
+          print('[AURA-YT] InnerTube IOS resolved itag=${f['itag']} (${f['mimeType']}) for $videoIdStr');
+          return streamUrl;
+        }
+      }
+    } catch (e) {
+      print('[AURA-YT] InnerTube IOS error for $videoIdStr: $e');
+    }
+    return null;
+  }
+
+  Future<String?> _fetchStreamWithRetry(String videoIdStr, {int retryCount = 0, Track? track}) async {
     if (kIsWeb) {
       return await _fetchStreamWeb(videoIdStr, track: track);
     }
 
+    // 1. Primary fast path: Direct InnerTube IOS client + chunked-range verified URL.
+    final innerTubeUrl = await _fetchStreamInnerTubeIos(videoIdStr);
+    if (innerTubeUrl != null && innerTubeUrl.isNotEmpty) {
+      return innerTubeUrl;
+    }
+
+    // 2. Secondary fallback: youtube_explode_dart tv/androidSdkless clients.
     for (int attempt = 0; attempt <= retryCount; attempt++) {
       try {
         final videoId = VideoId(videoIdStr);
         final manifest = await _yt.videos.streamsClient
-            .getManifest(videoId)
-            .timeout(const Duration(seconds: 8));
+            .getManifest(videoId, ytClients: [YoutubeApiClient.tv, YoutubeApiClient.androidSdkless])
+            .timeout(const Duration(seconds: 5));
 
-        // ROOT CAUSE FIX: YouTube DASH audio-only streams (itag 140/251) reject open-ended
-        // range requests (Range: bytes=0-) with HTTP 403 Forbidden because YouTube enforces
-        // SABR / PO Token chunking. In contrast, progressive muxed MP4 streams (itag 18) are
-        // standard progressive HTTP download streams that support open-ended range requests
-        // (206 Partial Content) and play flawlessly on ExoPlayer (Android) & AVPlayer (iOS).
-        // ExoPlayer automatically plays only the AAC audio track from the MP4 container without video.
         final progressiveStreams = manifest.muxed.toList();
         if (progressiveStreams.isNotEmpty) {
-          // itag 18 is 360p progressive MP4 with AAC stereo audio (96-128 kbps).
-          // It provides high quality audio with minimal video bitrate for quick buffering.
           final itag18 = progressiveStreams.where((s) => s.tag == 18).firstOrNull;
           final selected = itag18 ?? (progressiveStreams..sort((a, b) => a.bitrate.compareTo(b.bitrate))).first;
           final streamUrl = selected.url.toString();
 
-          // Cache for 30 minutes (YouTube URLs expire unpredictably)
           _streamCache[videoIdStr] = _CachedStream(
             url: streamUrl,
             expiry: DateTime.now().add(const Duration(minutes: 30)),
           );
 
-          print('[AURA-YT] Successfully resolved progressive stream (itag ${selected.tag}, ${selected.container.name}, ${selected.size}) for $videoIdStr');
+          print('[AURA-YT] Resolved progressive stream (itag ${selected.tag}) for $videoIdStr');
           return streamUrl;
         }
 
-        // Fallback to audio-only streams if no muxed stream is available
         final audioStreams = manifest.audioOnly;
         if (audioStreams.isNotEmpty) {
           final mp4Streams = audioStreams.where((s) => s.container.name.toLowerCase() == 'mp4').toList();
@@ -394,7 +561,6 @@ class YouTubeSource implements MusicSource {
               : audioStreams.withHighestBitrate();
           final streamUrl = bestAudio.url.toString();
 
-          // Cache for 30 minutes (YouTube URLs expire unpredictably)
           _streamCache[videoIdStr] = _CachedStream(
             url: streamUrl,
             expiry: DateTime.now().add(const Duration(minutes: 30)),
@@ -403,71 +569,82 @@ class YouTubeSource implements MusicSource {
           print('[AURA-YT] Resolved fallback audio stream (${bestAudio.container.name}, ${bestAudio.bitrate}) for $videoIdStr');
           return streamUrl;
         }
-
-        return null;
       } catch (e) {
         print('[AURA-YT] Stream attempt $attempt failed for $videoIdStr: $e');
         if (attempt < retryCount) {
           resetClient();
-          await Future.delayed(const Duration(milliseconds: 500));
-        } else {
-          rethrow;
+          await Future.delayed(const Duration(milliseconds: 300));
         }
       }
     }
-    return null;
+
+    // 3. Tertiary fallback: parallel Invidious mirrors + JioSaavn title/artist resolution
+    resetClient();
+    return await _fetchStreamWeb(videoIdStr, track: track);
   }
 
   Future<String?> _fetchStreamWeb(String videoIdStr, {Track? track}) async {
     print('[AURA-YT-WEB] Resolving stream for video $videoIdStr');
     final dio = Dio(BaseOptions(
-      connectTimeout: const Duration(seconds: 5),
-      receiveTimeout: const Duration(seconds: 5),
+      connectTimeout: const Duration(seconds: 3),
+      receiveTimeout: const Duration(seconds: 3),
     ));
 
-    for (final mirror in _invidiousMirrors) {
-      try {
-        final url = '$mirror/api/v1/videos/$videoIdStr';
-        final response = await dio.get(url);
-        if (response.statusCode == 200 && response.data is Map) {
-          final data = response.data as Map;
-          final adaptive = data['adaptiveFormats'] as List? ?? [];
+    // Query mirrors concurrently so dead mirrors do not stall playback.
+    final mirrorResults = await Future.wait(
+      _invidiousMirrors.map((mirror) async {
+        try {
+          final url = '$mirror/api/v1/videos/$videoIdStr';
+          final response = await dio.get(url);
+          if (response.statusCode == 200 && response.data is Map) {
+            final data = response.data as Map;
+            final adaptive = data['adaptiveFormats'] as List? ?? [];
 
-          String? chosenUrl;
-          int highestBitrate = 0;
+            String? chosenUrl;
+            int highestBitrate = 0;
 
-          for (final f in adaptive) {
-            if (f is! Map) continue;
-            final type = f['type']?.toString().toLowerCase() ?? '';
-            final fUrl = f['url']?.toString() ?? '';
-            final bitrate = int.tryParse(f['bitrate']?.toString() ?? '') ?? 0;
+            for (final f in adaptive) {
+              if (f is! Map) continue;
+              final type = f['type']?.toString().toLowerCase() ?? '';
+              final fUrl = f['url']?.toString() ?? '';
+              final bitrate = int.tryParse(f['bitrate']?.toString() ?? '') ?? 0;
 
-            if (type.contains('audio') && fUrl.isNotEmpty) {
-              if (chosenUrl == null || bitrate > highestBitrate) {
-                chosenUrl = fUrl;
-                highestBitrate = bitrate;
+              if (type.contains('audio') && fUrl.isNotEmpty) {
+                if (chosenUrl == null || bitrate > highestBitrate) {
+                  chosenUrl = fUrl;
+                  highestBitrate = bitrate;
+                }
               }
             }
-          }
 
-          if (chosenUrl != null && chosenUrl.isNotEmpty) {
-            print('[AURA-YT-WEB] Resolved audio stream from $mirror');
-            _streamCache[videoIdStr] = _CachedStream(
-              url: chosenUrl,
-              expiry: DateTime.now().add(const Duration(minutes: 20)),
-            );
-            return chosenUrl;
+            if (chosenUrl != null && chosenUrl.isNotEmpty) {
+              print('[AURA-YT-WEB] Resolved audio stream from $mirror');
+              return chosenUrl;
+            }
           }
+        } catch (e) {
+          print('[AURA-YT-WEB] Mirror $mirror stream notice: $e');
         }
-      } catch (e) {
-        print('[AURA-YT-WEB] Mirror $mirror stream notice: $e');
-      }
+        return null;
+      }),
+    );
+
+    final mirrorUrl = mirrorResults.whereType<String>().firstOrNull;
+    if (mirrorUrl != null && mirrorUrl.isNotEmpty) {
+      _streamCache[videoIdStr] = _CachedStream(
+        url: mirrorUrl,
+        expiry: DateTime.now().add(const Duration(minutes: 20)),
+      );
+      return mirrorUrl;
     }
 
-    // Fallback on Web: resolve via JioSaavn CDN if track info is available
+    // Fallback: resolve via JioSaavn CDN by title/artist if available
     if (track != null && track.title.isNotEmpty) {
       print('[AURA-YT-WEB] Invidious mirrors failed, resolving via AudioUrlResolver for "${track.title}"');
-      final fallbackUrl = await AudioUrlResolver.instance.resolveAudioUrl(track);
+      final fallbackUrl = await AudioUrlResolver.instance.resolveAudioUrl(
+        track.copyWith(id: '', source: 'jiosaavn', audioUrl: ''),
+        forceFresh: true,
+      );
       if (fallbackUrl != null && fallbackUrl.isNotEmpty) {
         return fallbackUrl;
       }

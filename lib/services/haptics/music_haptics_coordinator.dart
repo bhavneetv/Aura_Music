@@ -22,6 +22,9 @@ enum HapticTrackStatus {
   /// Pre-computed timeline loaded and actively synced to playback.
   ready,
 
+  /// Active track is from YouTube; Music Haptics supports JioSaavn & local songs.
+  jioSaavnOnly,
+
   /// Analysis failed or stream format could not be decoded.
   unavailable,
 }
@@ -171,6 +174,20 @@ class MusicHapticsCoordinator with WidgetsBindingObserver {
     _schedulePreload();
   }
 
+  /// Returns true when [track] can be analyzed cleanly for Music Haptics.
+  /// Pure YouTube streams (`googlevideo` or unresolved `yt_*`) are excluded;
+  /// JioSaavn tracks and local offline files are supported.
+  static bool isTrackSupportedForHaptics(Track track) {
+    final url = track.audioUrl.trim().toLowerCase();
+    if (url.isNotEmpty && !url.startsWith('http://') && !url.startsWith('https://')) {
+      return true;
+    }
+    if (track.isYouTube && !url.contains('saavncdn.com')) {
+      return false;
+    }
+    return true;
+  }
+
   /// Resolves the next [limit] distinct upcoming tracks in playback order.
   static List<Track> resolveUpcomingTracks({
     required List<Track> queue,
@@ -194,7 +211,9 @@ class MusicHapticsCoordinator with WidgetsBindingObserver {
       if (rawIdx >= queue.length && !repeatAll) break;
       final idx = rawIdx % queue.length;
       final candidate = queue[idx];
-      if (candidate.id.isNotEmpty && seenIds.add(candidate.id)) {
+      if (candidate.id.isNotEmpty &&
+          isTrackSupportedForHaptics(candidate) &&
+          seenIds.add(candidate.id)) {
         result.add(candidate);
       }
     }
@@ -243,6 +262,16 @@ class MusicHapticsCoordinator with WidgetsBindingObserver {
 
     if (!_output.isSupported) {
       _emitStatus(const MusicHapticsStatusSnapshot(status: HapticTrackStatus.unsupportedDevice));
+      return;
+    }
+
+    if (!isTrackSupportedForHaptics(track)) {
+      await _player.setTimeline(null);
+      _emitStatus(MusicHapticsStatusSnapshot(
+        status: HapticTrackStatus.jioSaavnOnly,
+        trackId: track.id,
+      ));
+      _schedulePreload();
       return;
     }
 

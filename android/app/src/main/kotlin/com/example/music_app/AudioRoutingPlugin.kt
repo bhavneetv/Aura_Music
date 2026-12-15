@@ -56,6 +56,7 @@ class AudioRoutingPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Event
     }
 
     override fun onDetachedFromEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
+        releaseEffects()
         unregisterReceivers()
         methodChannel?.setMethodCallHandler(null)
         eventChannel?.setStreamHandler(null)
@@ -156,6 +157,20 @@ class AudioRoutingPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Event
                 val audioSessionId = call.argument<Int>("audioSessionId") ?: 0
                 val success = setVirtual3dSound(enabled, strength, mode, audioSessionId)
                 result.success(success)
+            }
+            "setEqualizerParams" -> {
+                val enabled = call.argument<Boolean>("enabled") ?: false
+                val gainsList = call.argument<List<Number>>("gainsDb")
+                    ?.map { it.toFloat() }
+                    ?: listOf(0f, 0f, 0f, 0f, 0f)
+                val bassStrength = (call.argument<Double>("bassBoostStrength") ?: 0.0).toFloat()
+                val loudnessDb = (call.argument<Double>("loudnessGainDb") ?: 0.0).toFloat()
+                val audioSessionId = call.argument<Int>("audioSessionId") ?: 0
+                val success = setEqualizerParams(enabled, gainsList, bassStrength, loudnessDb, audioSessionId)
+                result.success(success)
+            }
+            "getEqualizerCapabilities" -> {
+                result.success(getEqualizerCapabilities())
             }
             else -> result.notImplemented()
         }
@@ -389,10 +404,22 @@ class AudioRoutingPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Event
     private var virtualizer: android.media.audiofx.Virtualizer? = null
     private var bassBoost: android.media.audiofx.BassBoost? = null
     private var presetReverb: android.media.audiofx.PresetReverb? = null
-    private var activeSessionId: Int = 0
+    private var equalizer: android.media.audiofx.Equalizer? = null
+    private var loudnessEnhancer: android.media.audiofx.LoudnessEnhancer? = null
+    private var activeSessionId: Int = -1
+
+    // Remembered effect states so Spatial 3D and 5-band Equalizer compose seamlessly
+    private var spatialEnabled: Boolean = false
+    private var spatialStrength: Float = 0.65f
+    private var spatialMode: String = "Wide Room"
+
+    private var eqEnabled: Boolean = false
+    private var eqGainsDb: List<Float> = listOf(0f, 0f, 0f, 0f, 0f)
+    private var eqBassStrength: Float = 0f
+    private var eqLoudnessDb: Float = 0f
 
     private fun releaseEffects() {
-        android.util.Log.d("AURA-3D", "Releasing spatial 3D effects on session $activeSessionId")
+        android.util.Log.d("AURA-3D", "Releasing audio effects on session $activeSessionId")
         try {
             virtualizer?.enabled = false
             virtualizer?.release()
@@ -410,96 +437,149 @@ class AudioRoutingPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Event
             presetReverb?.release()
         } catch (_: Exception) {}
         presetReverb = null
+
+        try {
+            equalizer?.enabled = false
+            equalizer?.release()
+        } catch (_: Exception) {}
+        equalizer = null
+
+        try {
+            loudnessEnhancer?.enabled = false
+            loudnessEnhancer?.release()
+        } catch (_: Exception) {}
+        loudnessEnhancer = null
+
         activeSessionId = -1
     }
 
-    private fun setVirtual3dSound(enabled: Boolean, strength: Float, mode: String, audioSessionId: Int): Boolean {
-        android.util.Log.d("AURA-3D", "setVirtual3dSound: enabled=$enabled, strength=$strength, mode=$mode, audioSessionId=$audioSessionId (current activeSession=$activeSessionId)")
-        if (!enabled) {
+    private fun ensureAudioEffects(audioSessionId: Int) {
+        val targetSession = if (audioSessionId > 0) audioSessionId else 0
+        if (targetSession == activeSessionId &&
+            (virtualizer != null || equalizer != null || bassBoost != null)
+        ) {
+            return
+        }
+
+        releaseEffects()
+        activeSessionId = targetSession
+        android.util.Log.d("AURA-EQ", "Creating audiofx on targetSession: $targetSession")
+
+        try {
+            virtualizer = android.media.audiofx.Virtualizer(0, targetSession)
+        } catch (e: Exception) {
+            if (targetSession != 0) {
+                try {
+                    virtualizer = android.media.audiofx.Virtualizer(0, 0)
+                    activeSessionId = 0
+                } catch (_: Exception) {}
+            }
+        }
+
+        try {
+            equalizer = android.media.audiofx.Equalizer(0, activeSessionId)
+        } catch (e: Exception) {
+            android.util.Log.w("AURA-EQ", "Equalizer creation failed on session $activeSessionId: $e")
+        }
+
+        try {
+            bassBoost = android.media.audiofx.BassBoost(0, activeSessionId)
+        } catch (e: Exception) {
+            android.util.Log.w("AURA-EQ", "BassBoost creation failed: $e")
+        }
+
+        try {
+            presetReverb = android.media.audiofx.PresetReverb(0, activeSessionId)
+        } catch (e: Exception) {
+            android.util.Log.w("AURA-EQ", "PresetReverb creation failed: $e")
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+            try {
+                loudnessEnhancer = android.media.audiofx.LoudnessEnhancer(activeSessionId)
+            } catch (e: Exception) {
+                android.util.Log.w("AURA-EQ", "LoudnessEnhancer creation failed: $e")
+            }
+        }
+    }
+
+    private fun applyAllEffects(): Boolean {
+        if (!spatialEnabled && !eqEnabled) {
             releaseEffects()
             return true
         }
 
         return try {
-            val targetSession = if (audioSessionId > 0) audioSessionId else 0
-
-            // If audio session ID changed or effects not created, re-create effects on target session
-            if (virtualizer == null || targetSession != activeSessionId) {
-                releaseEffects()
-                activeSessionId = targetSession
-                android.util.Log.d("AURA-3D", "Creating audiofx on targetSession: $targetSession")
-                try {
-                    virtualizer = android.media.audiofx.Virtualizer(0, targetSession)
-                    android.util.Log.d("AURA-3D", "Virtualizer created successfully on session $targetSession")
-                } catch (e: Exception) {
-                    android.util.Log.e("AURA-3D", "Virtualizer failed on session $targetSession, trying fallback to 0: $e")
-                    if (targetSession != 0) {
-                        try {
-                            virtualizer = android.media.audiofx.Virtualizer(0, 0)
-                            activeSessionId = 0
-                        } catch (err: Exception) {
-                            android.util.Log.e("AURA-3D", "Virtualizer fallback to 0 also failed: $err")
-                        }
-                    }
-                }
-
-                try {
-                    bassBoost = android.media.audiofx.BassBoost(0, activeSessionId)
-                    android.util.Log.d("AURA-3D", "BassBoost created successfully on session $activeSessionId")
-                } catch (e: Exception) {
-                    android.util.Log.w("AURA-3D", "BassBoost creation failed: $e")
-                }
-
-                try {
-                    presetReverb = android.media.audiofx.PresetReverb(0, activeSessionId)
-                    android.util.Log.d("AURA-3D", "PresetReverb created successfully on session $activeSessionId")
-                } catch (e: Exception) {
-                    android.util.Log.w("AURA-3D", "PresetReverb creation failed: $e")
-                }
-            }
-
-            // Apply 3D Virtualizer
+            // 1. Apply 3D Virtualizer
             virtualizer?.let { v ->
-                v.enabled = enabled
-                if (enabled) {
+                v.enabled = spatialEnabled
+                if (spatialEnabled) {
                     if (v.strengthSupported) {
-                        val s = (strength.coerceIn(0f, 1f) * 1000).toInt().toShort()
+                        val s = (spatialStrength.coerceIn(0f, 1f) * 1000).toInt().toShort()
                         v.setStrength(s)
-                        android.util.Log.d("AURA-3D", "Virtualizer strength set to $s")
                     }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                         try {
                             v.forceVirtualizationMode(android.media.audiofx.Virtualizer.VIRTUALIZATION_MODE_BINAURAL)
-                            android.util.Log.d("AURA-3D", "Virtualizer mode set to BINAURAL")
                         } catch (_: Exception) {
                             try {
                                 v.forceVirtualizationMode(android.media.audiofx.Virtualizer.VIRTUALIZATION_MODE_TRANSAURAL)
-                                android.util.Log.d("AURA-3D", "Virtualizer mode set to TRANSAURAL fallback")
                             } catch (_: Exception) {}
                         }
                     }
                 }
             }
 
-            // Apply Bass Boost & Reverb based on preset mode for rich spatial presence
-            bassBoost?.let { bb ->
-                bb.enabled = enabled
-                if (enabled && bb.strengthSupported) {
-                    val boostStrength: Short = when (mode) {
-                        "Bass Surround 3D" -> ((strength * 800).coerceIn(0f, 1000f)).toInt().toShort()
-                        "Concert Hall" -> ((strength * 450).coerceIn(0f, 1000f)).toInt().toShort()
-                        "Wide Room" -> ((strength * 250).coerceIn(0f, 1000f)).toInt().toShort()
-                        else -> 0
+            // 2. Apply Hardware 5-band Equalizer (maps UI dB curve onto device band count/range)
+            equalizer?.let { eq ->
+                eq.enabled = eqEnabled
+                if (eqEnabled) {
+                    val numBands = eq.numberOfBands.toInt()
+                    val levelRange = eq.bandLevelRange
+                    val minLevel = levelRange[0].toInt()
+                    val maxLevel = levelRange[1].toInt()
+
+                    for (band in 0 until numBands) {
+                        val mappedFloat = if (numBands <= 1 || eqGainsDb.size <= 1) {
+                            eqGainsDb.firstOrNull() ?: 0f
+                        } else {
+                            val pos = (band.toFloat() / (numBands - 1)) * (eqGainsDb.size - 1)
+                            val low = pos.toInt().coerceIn(0, eqGainsDb.size - 1)
+                            val high = (low + 1).coerceIn(0, eqGainsDb.size - 1)
+                            val frac = pos - low
+                            eqGainsDb[low] * (1f - frac) + eqGainsDb[high] * frac
+                        }
+                        // Clamp UI [-12dB..+12dB] into millibels bounded by device capabilities
+                        val targetMb = (mappedFloat * 100f).toInt().coerceIn(minLevel, maxLevel)
+                        eq.setBandLevel(band.toShort(), targetMb.toShort())
                     }
-                    bb.setStrength(boostStrength)
-                    android.util.Log.d("AURA-3D", "BassBoost strength set to $boostStrength for $mode")
                 }
             }
 
+            // 3. Apply BassBoost (compose EQ bass slider + Spatial 3D Bass Surround safely)
+            bassBoost?.let { bb ->
+                val spatialBass: Float = if (spatialEnabled) {
+                    when (spatialMode) {
+                        "Bass Surround 3D" -> (spatialStrength * 0.80f).coerceIn(0f, 1f)
+                        "Concert Hall" -> (spatialStrength * 0.45f).coerceIn(0f, 1f)
+                        "Wide Room" -> (spatialStrength * 0.25f).coerceIn(0f, 1f)
+                        else -> 0f
+                    }
+                } else 0f
+                val eqBass = if (eqEnabled) eqBassStrength.coerceIn(0f, 1f) else 0f
+                val effectiveBass = maxOf(spatialBass, eqBass)
+                val shouldEnableBass = effectiveBass > 0.01f
+                bb.enabled = shouldEnableBass
+                if (shouldEnableBass && bb.strengthSupported) {
+                    bb.setStrength((effectiveBass * 1000f).toInt().coerceIn(0, 1000).toShort())
+                }
+            }
+
+            // 4. Apply Reverb for Spatial 3D mode
             presetReverb?.let { pr ->
-                pr.enabled = enabled
-                if (enabled) {
-                    val reverbPreset: Short = when (mode) {
+                pr.enabled = spatialEnabled
+                if (spatialEnabled) {
+                    val reverbPreset: Short = when (spatialMode) {
                         "Concert Hall" -> android.media.audiofx.PresetReverb.PRESET_LARGEHALL
                         "Wide Room" -> android.media.audiofx.PresetReverb.PRESET_LARGEROOM
                         "Bass Surround 3D" -> android.media.audiofx.PresetReverb.PRESET_MEDIUMHALL
@@ -508,16 +588,71 @@ class AudioRoutingPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Event
                     }
                     try {
                         pr.preset = reverbPreset
-                        android.util.Log.d("AURA-3D", "PresetReverb preset set to $reverbPreset for $mode")
                     } catch (_: Exception) {}
+                }
+            }
+
+            // 5. Apply Loudness Enhancer / Preamp Gain (API 19+)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+                loudnessEnhancer?.let { le ->
+                    val shouldEnableLoudness = eqEnabled && eqLoudnessDb > 0.1f
+                    le.enabled = shouldEnableLoudness
+                    if (shouldEnableLoudness) {
+                        val gainMb = (eqLoudnessDb.coerceIn(0f, 10f) * 100f).toInt()
+                        le.setTargetGain(gainMb)
+                    }
                 }
             }
 
             true
         } catch (e: Exception) {
-            android.util.Log.e("AURA-3D", "Error applying 3D sound: $e")
-            e.printStackTrace()
+            android.util.Log.e("AURA-EQ", "Error applying audio effects: $e")
             false
         }
+    }
+
+    private fun setVirtual3dSound(enabled: Boolean, strength: Float, mode: String, audioSessionId: Int): Boolean {
+        spatialEnabled = enabled
+        spatialStrength = strength.coerceIn(0f, 1f)
+        spatialMode = mode
+        if (!spatialEnabled && !eqEnabled) {
+            releaseEffects()
+            return true
+        }
+        ensureAudioEffects(audioSessionId)
+        return applyAllEffects()
+    }
+
+    private fun setEqualizerParams(
+        enabled: Boolean,
+        gainsDb: List<Float>,
+        bassBoostStrength: Float,
+        loudnessGainDb: Float,
+        audioSessionId: Int,
+    ): Boolean {
+        eqEnabled = enabled
+        eqGainsDb = if (gainsDb.isNotEmpty()) gainsDb else listOf(0f, 0f, 0f, 0f, 0f)
+        eqBassStrength = bassBoostStrength.coerceIn(0f, 1f)
+        eqLoudnessDb = loudnessGainDb.coerceIn(0f, 10f)
+        if (!spatialEnabled && !eqEnabled) {
+            releaseEffects()
+            return true
+        }
+        ensureAudioEffects(audioSessionId)
+        return applyAllEffects()
+    }
+
+    private fun getEqualizerCapabilities(): Map<String, Any> {
+        val bands = equalizer?.numberOfBands?.toInt() ?: 5
+        val range = equalizer?.bandLevelRange
+        val minDb = (range?.getOrNull(0)?.toDouble() ?: -1200.0) / 100.0
+        val maxDb = (range?.getOrNull(1)?.toDouble() ?: 1200.0) / 100.0
+        return mapOf(
+            "numberOfBands" to bands,
+            "minDb" to minDb,
+            "maxDb" to maxDb,
+            "hasBassBoost" to (bassBoost != null),
+            "hasLoudnessEnhancer" to (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT),
+        )
     }
 }

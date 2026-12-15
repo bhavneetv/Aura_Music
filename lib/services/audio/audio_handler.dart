@@ -9,7 +9,9 @@ import 'package:just_audio/just_audio.dart';
 import '../../models/track.dart';
 import '../storage/storage_service.dart';
 import '../widget/home_widget_service.dart';
+import 'equalizer_service.dart';
 import 'spatial_audio_service.dart';
+import 'youtube_stream_proxy.dart';
 
 Future<AudioHandler> initAudioHandler() async {
   return await AudioService.init(
@@ -43,6 +45,8 @@ class MyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler, Wi
   final _positionController = StreamController<Duration>.broadcast();
   final _durationController = StreamController<Duration?>.broadcast();
   final _playerStateController = StreamController<PlayerState>.broadcast();
+  final _errorController = StreamController<String>.broadcast();
+  double _currentSpeed = 1.0;
 
   String _audioFocusState = 'focused';
   AppLifecycleState _lifecycleState = AppLifecycleState.resumed;
@@ -73,18 +77,18 @@ class MyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler, Wi
   String? _currentlyLoadedTrackId;
   String? get currentlyLoadedTrackId => _currentlyLoadedTrackId;
 
-  /// Sets _isTrackTransitioning with a safety watchdog timer (15s) so iOS
+  /// Sets _isTrackTransitioning with a safety watchdog timer (22s) so iOS
   /// never gets trapped in a perpetual 'playing=true' state if a network request hangs.
   void _setTrackTransitioning(bool value) {
     _isTrackTransitioning = value;
     _transitionSafetyTimer?.cancel();
     _transitionSafetyTimer = null;
     if (value) {
-      _transitionSafetyTimer = Timer(const Duration(seconds: 15), () {
+      _transitionSafetyTimer = Timer(const Duration(seconds: 22), () {
         if (_isTrackTransitioning) {
           logPlaybackEvent(
             eventName: 'TRANSITION_SAFETY_TIMEOUT_FORCED_RESET',
-            error: 'Track transition exceeded 15s timeout. Forcing _isTrackTransitioning = false',
+            error: 'Track transition exceeded 22s timeout. Forcing _isTrackTransitioning = false',
           );
           _isTrackTransitioning = false;
           _broadcastState();
@@ -104,6 +108,7 @@ class MyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler, Wi
   Stream<Duration> get activePositionStream => _positionController.stream;
   Stream<Duration?> get activeDurationStream => _durationController.stream;
   Stream<PlayerState> get activePlayerStateStream => _playerStateController.stream;
+  Stream<String> get activeErrorStream => _errorController.stream;
 
   MyAudioHandler() {
     _activePlayer = _playerA;
@@ -154,14 +159,36 @@ class MyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler, Wi
 
     _playerA.androidAudioSessionIdStream.listen((sessionId) {
       if (_activePlayer == _playerA && sessionId != null) {
-        SpatialAudioService.updateAudioSessionId(sessionId);
+        _syncAudioEffectsSession(sessionId);
       }
     });
     _playerB.androidAudioSessionIdStream.listen((sessionId) {
       if (_activePlayer == _playerB && sessionId != null) {
-        SpatialAudioService.updateAudioSessionId(sessionId);
+        _syncAudioEffectsSession(sessionId);
       }
     });
+
+    _playerA.errorStream.listen((err) {
+      if (_activePlayer == _playerA) {
+        logPlaybackEvent(eventName: 'PLAYER_A_ERROR', error: err.message);
+        _errorController.add(err.message ?? 'Playback error');
+      } else {
+        _preloadedTrack = null;
+      }
+    });
+    _playerB.errorStream.listen((err) {
+      if (_activePlayer == _playerB) {
+        logPlaybackEvent(eventName: 'PLAYER_B_ERROR', error: err.message);
+        _errorController.add(err.message ?? 'Playback error');
+      } else {
+        _preloadedTrack = null;
+      }
+    });
+  }
+
+  void _syncAudioEffectsSession(int? sessionId) {
+    SpatialAudioService.updateAudioSessionId(sessionId);
+    EqualizerService.updateAudioSessionId(sessionId);
   }
 
   AudioPlayer get player => _activePlayer;
@@ -180,13 +207,39 @@ class MyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler, Wi
 
   // ── Audio Controls ─────────────────────────────────────────
 
+  void _startPlayerNonBlocking(AudioPlayer target, String trackId) {
+    target.play().catchError((Object e) {
+      logPlaybackEvent(
+        eventName: 'PLAY_ASYNC_ERROR',
+        currentTrackId: trackId,
+        error: e.toString(),
+      );
+      if (_activePlayer == target) {
+        _errorController.add(e.toString());
+      }
+    });
+  }
+
+  Future<void> _setPlayerSourceWithTimeout(AudioPlayer target, String url) async {
+    String effectiveUrl = url;
+    if (YouTubeStreamProxy.needsProxy(effectiveUrl)) {
+      effectiveUrl = await YouTubeStreamProxy.instance.getPlayableUrl(effectiveUrl);
+    }
+    final future = (effectiveUrl.startsWith('http://') || effectiveUrl.startsWith('https://'))
+        ? target.setAudioSource(
+            AudioSource.uri(Uri.parse(effectiveUrl), headers: _getHeadersForUrl(effectiveUrl)),
+          )
+        : target.setFilePath(effectiveUrl);
+    await future.timeout(const Duration(seconds: 12));
+  }
+
   @override
   Future<void> play() async {
     await _ensureAudioSessionActive();
-    _activePlayer.play(); // don't await, it blocks until song ends
-    SpatialAudioService.updateAudioSessionId(_activePlayer.androidAudioSessionId);
+    _startPlayerNonBlocking(_activePlayer, _currentlyLoadedTrackId ?? '');
+    _syncAudioEffectsSession(_activePlayer.androidAudioSessionId);
     if (_isCrossfadeActive) {
-      _fadePlayer.play();
+      _startPlayerNonBlocking(_fadePlayer, '');
     }
     _broadcastState();
   }
@@ -202,6 +255,7 @@ class MyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler, Wi
 
   @override
   Future<void> setSpeed(double speed) async {
+    _currentSpeed = speed;
     await _activePlayer.setSpeed(speed);
     if (_isCrossfadeActive) {
       await _fadePlayer.setSpeed(speed);
@@ -221,8 +275,8 @@ class MyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler, Wi
 
   @override
   Future<void> stop() async {
-    WidgetsBinding.instance.removeObserver(this);
     cancelCrossfade();
+    _preloadedTrack = null;
     await _activePlayer.stop();
     await _fadePlayer.stop();
     _broadcastState();
@@ -335,21 +389,26 @@ class MyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler, Wi
 
     try {
       String url = _normalizeUrl(nextTrack.audioUrl);
-      
+      if (url.isEmpty) return;
+
       // Stop anything currently on the fade player and mute it just in case
       await _fadePlayer.stop();
-      await _fadePlayer.setVolume(0.0); 
+      await _fadePlayer.setVolume(0.0);
 
-      if (url.startsWith('http://') || url.startsWith('https://')) {
-        await _fadePlayer.setAudioSource(AudioSource.uri(Uri.parse(url), headers: _getHeadersForUrl(url)));
-      } else {
-        await _fadePlayer.setFilePath(url);
+      await _setPlayerSourceWithTimeout(_fadePlayer, url);
+
+      if (_fadePlayer.processingState != ProcessingState.ready) {
+        _preloadedTrack = null;
+        return;
       }
-      
+
       _preloadedTrack = nextTrack;
       logPlaybackEvent(eventName: 'PRELOAD_TRACK_SUCCESS', currentTrackId: nextTrack.id);
     } catch (e) {
       _preloadedTrack = null;
+      try {
+        await _fadePlayer.stop();
+      } catch (_) {}
       logPlaybackEvent(eventName: 'PRELOAD_TRACK_FAILED', currentTrackId: nextTrack.id, error: e.toString());
     }
   }
@@ -462,7 +521,10 @@ class MyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler, Wi
         return;
       }
 
-      if (_preloadedTrack?.id == track.id) {
+      final bool canUsePreloaded = _preloadedTrack?.id == track.id &&
+          _fadePlayer.processingState == ProcessingState.ready;
+
+      if (canUsePreloaded) {
         logPlaybackEvent(
           eventName: 'USING_PRELOADED_PLAYER', 
           currentTrackId: track.id,
@@ -476,6 +538,9 @@ class MyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler, Wi
         _fadePlayer = outgoingPlayer;
         
         await _activePlayer.setVolume(1.0);
+        if ((_currentSpeed - 1.0).abs() > 0.01) {
+          await _activePlayer.setSpeed(_currentSpeed);
+        }
 
         // CRITICAL iOS FIX: Re-verify & reactivate audio session AFTER player swap
         // immediately before calling play() on the new active player.
@@ -484,8 +549,8 @@ class MyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler, Wi
         _currentlyLoadedTrackId = track.id;
         updateTrackMediaItem(track);
 
-        _activePlayer.play(); // DON'T AWAIT: it blocks until song finishes!
-        SpatialAudioService.updateAudioSessionId(_activePlayer.androidAudioSessionId);
+        _startPlayerNonBlocking(_activePlayer, track.id);
+        _syncAudioEffectsSession(_activePlayer.androidAudioSessionId);
         _preloadedTrack = null;
 
         // Clean up the old player asynchronously with await to guarantee no leaked observers
@@ -499,7 +564,7 @@ class MyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler, Wi
         _setTrackTransitioning(false);
         _broadcastState();
       } else {
-        // Cold start (track wasn't preloaded)
+        // Cold start (track wasn't preloaded or preloaded player wasn't ready)
         await resetForNewTrack();
         _preloadedTrack = null;
 
@@ -509,12 +574,11 @@ class MyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler, Wi
           overrideAudioSource: url,
         );
 
-        if (url.startsWith('http://') || url.startsWith('https://')) {
-          await _activePlayer.setAudioSource(AudioSource.uri(Uri.parse(url), headers: _getHeadersForUrl(url)));
-        } else {
-          await _activePlayer.setFilePath(url);
-        }
+        await _setPlayerSourceWithTimeout(_activePlayer, url);
         await _activePlayer.setVolume(1.0);
+        if ((_currentSpeed - 1.0).abs() > 0.01) {
+          await _activePlayer.setSpeed(_currentSpeed);
+        }
 
         logPlaybackEvent(
           eventName: 'SET_AUDIO_SOURCE_DONE',
@@ -530,8 +594,8 @@ class MyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler, Wi
         _currentlyLoadedTrackId = track.id;
         updateTrackMediaItem(track);
 
-        _activePlayer.play(); // DON'T AWAIT
-        SpatialAudioService.updateAudioSessionId(_activePlayer.androidAudioSessionId);
+        _startPlayerNonBlocking(_activePlayer, track.id);
+        _syncAudioEffectsSession(_activePlayer.androidAudioSessionId);
         _setTrackTransitioning(false);
         _broadcastState();
       }
@@ -579,8 +643,9 @@ class MyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler, Wi
         overrideAudioSource: url,
       );
 
-      // Check if incoming player is already loaded with preloadedTrack
-      if (_preloadedTrack?.id == nextTrack.id) {
+      // Check if incoming player is already loaded and ready with preloadedTrack
+      if (_preloadedTrack?.id == nextTrack.id &&
+          incomingPlayer.processingState == ProcessingState.ready) {
         logPlaybackEvent(
           eventName: 'CROSSFADE_USING_PRELOADED',
           currentTrackId: nextTrack.id,
@@ -590,21 +655,20 @@ class MyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler, Wi
         // Load incoming track on the fade player
         await incomingPlayer.stop();
         await incomingPlayer.setVolume(0.0);
-        if (url.startsWith('http://') || url.startsWith('https://')) {
-          await incomingPlayer.setAudioSource(AudioSource.uri(Uri.parse(url), headers: _getHeadersForUrl(url)));
-        } else {
-          await incomingPlayer.setFilePath(url);
-        }
+        await _setPlayerSourceWithTimeout(incomingPlayer, url);
       }
 
       // Start playback on incoming player at volume 0
       await _ensureAudioSessionActive();
-      incomingPlayer.play(); // DON'T AWAIT
+      if ((_currentSpeed - 1.0).abs() > 0.01) {
+        await incomingPlayer.setSpeed(_currentSpeed);
+      }
+      _startPlayerNonBlocking(incomingPlayer, nextTrack.id);
 
       // Swap active player references — incoming is now active, outgoing is fade player
       _activePlayer = incomingPlayer;
       _fadePlayer = outgoingPlayer;
-      SpatialAudioService.updateAudioSessionId(_activePlayer.androidAudioSessionId);
+      _syncAudioEffectsSession(_activePlayer.androidAudioSessionId);
       _preloadedTrack = null;
       _isCrossfadeActive = true;
 
@@ -703,20 +767,19 @@ class MyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler, Wi
 
       String url = _normalizeUrl(track.audioUrl);
 
-      if (url.startsWith('http://') || url.startsWith('https://')) {
-        await _activePlayer.setAudioSource(AudioSource.uri(Uri.parse(url), headers: _getHeadersForUrl(url)));
-      } else {
-        await _activePlayer.setFilePath(url);
-      }
-      
+      await _setPlayerSourceWithTimeout(_activePlayer, url);
+
       await _activePlayer.seek(position);
       await _activePlayer.setVolume(1.0);
+      if ((_currentSpeed - 1.0).abs() > 0.01) {
+        await _activePlayer.setSpeed(_currentSpeed);
+      }
       await _ensureAudioSessionActive();
 
       _currentlyLoadedTrackId = track.id;
       updateTrackMediaItem(track);
 
-      _activePlayer.play(); // DON'T AWAIT
+      _startPlayerNonBlocking(_activePlayer, track.id);
       _setTrackTransitioning(false);
       _broadcastState();
 
@@ -765,23 +828,20 @@ class MyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler, Wi
 
       // 3. Reload audio source
       String url = _normalizeUrl(track.audioUrl);
-      if (url.startsWith('http://') || url.startsWith('https://')) {
-        await _activePlayer.setAudioSource(
-          AudioSource.uri(Uri.parse(url), headers: _getHeadersForUrl(url)),
-        );
-      } else {
-        await _activePlayer.setFilePath(url);
-      }
+      await _setPlayerSourceWithTimeout(_activePlayer, url);
 
       await _activePlayer.seek(position);
       await _activePlayer.setVolume(1.0);
+      if ((_currentSpeed - 1.0).abs() > 0.01) {
+        await _activePlayer.setSpeed(_currentSpeed);
+      }
       await _ensureAudioSessionActive();
 
       _currentlyLoadedTrackId = track.id;
       updateTrackMediaItem(track);
 
-      _activePlayer.play();
-      SpatialAudioService.updateAudioSessionId(_activePlayer.androidAudioSessionId);
+      _startPlayerNonBlocking(_activePlayer, track.id);
+      _syncAudioEffectsSession(_activePlayer.androidAudioSessionId);
 
       _setTrackTransitioning(false);
       _broadcastState();

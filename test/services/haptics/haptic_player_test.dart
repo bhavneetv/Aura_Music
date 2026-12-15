@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:music_app/models/haptic_event.dart';
 import 'package:music_app/services/haptics/haptic_output.dart';
 import 'package:music_app/services/haptics/haptic_player.dart';
@@ -202,6 +204,29 @@ void main() {
       expect(fakeOutput.played.length, equals(1));
       expect(fakeOutput.played.first.event.intensity, closeTo(0.30, 0.001));
       player.dispose();
+    });
+
+    test('HapticSettingsNotifier.resetDefaults restores optimal best config', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+
+      container.read(hapticSettingsProvider);
+      final notifier = container.read(hapticSettingsProvider.notifier);
+      await notifier.setEnabled(false);
+      await notifier.setIntensity(0.25);
+      await notifier.setBassSensitivity(1.8);
+      await notifier.setSyncOffsetMs(180);
+      await notifier.setPlayInBackground(true);
+
+      await notifier.resetDefaults();
+      final state = container.read(hapticSettingsProvider);
+      expect(state.enabled, isTrue);
+      expect(state.intensity, closeTo(0.68, 0.001));
+      expect(state.bassSensitivity, closeTo(1.0, 0.001));
+      expect(state.syncOffsetMs, equals(0));
+      expect(state.playInBackground, isFalse);
     });
   });
 }

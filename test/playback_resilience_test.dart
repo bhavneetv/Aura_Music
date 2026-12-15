@@ -31,5 +31,36 @@ void main() {
       expect(updated.status, PlaybackStatus.playing);
       expect(updated.playRequested, true);
     });
+
+    test('isPrematureCompletion flags immediate collapse on normal tracks', () {
+      expect(
+        PlaybackNotifier.isPrematureCompletion(
+          position: Duration.zero,
+          totalDuration: const Duration(minutes: 3),
+        ),
+        isTrue,
+      );
+      expect(
+        PlaybackNotifier.isPrematureCompletion(
+          position: const Duration(milliseconds: 800),
+          totalDuration: const Duration(seconds: 45),
+        ),
+        isTrue,
+      );
+      expect(
+        PlaybackNotifier.isPrematureCompletion(
+          position: const Duration(minutes: 2, seconds: 58),
+          totalDuration: const Duration(minutes: 3),
+        ),
+        isFalse,
+      );
+      expect(
+        PlaybackNotifier.isPrematureCompletion(
+          position: const Duration(seconds: 1),
+          totalDuration: const Duration(seconds: 10),
+        ),
+        isFalse,
+      );
+    });
   });
 }

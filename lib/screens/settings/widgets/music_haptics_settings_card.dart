@@ -55,19 +55,23 @@ class MusicHapticsSettingsCard extends ConsumerWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Row(
+                        Wrap(
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          spacing: 8,
+                          runSpacing: 4,
                           children: [
                             const Text(
                               'Music Haptics',
                               style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
                             ),
-                            const SizedBox(width: 8),
                             _StatusPill(status: status, enabled: settings.enabled, accent: accent),
                           ],
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          'Tactile vibrations synced to bass & kick drums',
+                          settings.enabled && status?.status == HapticTrackStatus.jioSaavnOnly
+                              ? 'Only available for JioSaavn songs'
+                              : 'Tactile vibrations synced to bass & kick drums',
                           style: TextStyle(
                             fontSize: 12.5,
                             color: tintBase.withValues(alpha: 0.56),
@@ -234,7 +238,7 @@ class _MusicHapticsControlsBody extends StatelessWidget {
         ),
         const SizedBox(height: 12),
 
-        // Preview & Clear Cache row
+        // Preview & Reset buttons row + Clear Cache below to prevent narrow-screen overflow
         Row(
           children: [
             Expanded(
@@ -257,34 +261,81 @@ class _MusicHapticsControlsBody extends StatelessWidget {
                 icon: Icon(Icons.touch_app_rounded, size: 17, color: accent),
                 label: Text(
                   'Test thump',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(color: accent, fontWeight: FontWeight.w600, fontSize: 13),
                 ),
                 style: OutlinedButton.styleFrom(
                   side: BorderSide(color: accent.withValues(alpha: 0.35)),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-                  padding: const EdgeInsets.symmetric(vertical: 10),
+                  padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 10),
                 ),
               ),
             ),
-            const SizedBox(width: 10),
-            TextButton(
-              onPressed: () async {
-                await HapticTimelineRepository.instance.clearAll();
-                if (context.mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text('Cleared cached haptic timelines'),
-                      behavior: SnackBarBehavior.floating,
+            const SizedBox(width: 8),
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: () async {
+                  await notifier.resetDefaults();
+                  final preview = PlatformHapticOutput();
+                  await preview.init();
+                  await preview.prepare();
+                  preview.playEvent(
+                    const HapticEvent(
+                      timeMs: 0,
+                      intensity: 0.78,
+                      durationMs: 24,
+                      type: HapticEventType.transient,
+                      sharpness: 0.22,
                     ),
+                    userIntensity: 0.68,
                   );
-                }
-              },
-              child: Text(
-                'Clear cache',
-                style: TextStyle(color: subColor, fontSize: 12.5, fontWeight: FontWeight.w600),
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('Reset Music Haptics to best config'),
+                        behavior: SnackBarBehavior.floating,
+                      ),
+                    );
+                  }
+                },
+                icon: Icon(Icons.restart_alt_rounded, size: 17, color: accent),
+                label: Text(
+                  'Reset to best',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: accent, fontWeight: FontWeight.w600, fontSize: 13),
+                ),
+                style: OutlinedButton.styleFrom(
+                  side: BorderSide(color: accent.withValues(alpha: 0.35)),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                  padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 10),
+                ),
               ),
             ),
           ],
+        ),
+        const SizedBox(height: 4),
+        Align(
+          alignment: Alignment.centerRight,
+          child: TextButton.icon(
+            onPressed: () async {
+              await HapticTimelineRepository.instance.clearAll();
+              if (context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('Cleared cached haptic timelines'),
+                    behavior: SnackBarBehavior.floating,
+                  ),
+                );
+              }
+            },
+            icon: Icon(Icons.delete_sweep_outlined, size: 16, color: subColor),
+            label: Text(
+              'Clear cached timelines',
+              style: TextStyle(color: subColor, fontSize: 12, fontWeight: FontWeight.w600),
+            ),
+          ),
         ),
       ],
     );
@@ -403,6 +454,10 @@ class _StatusPill extends StatelessWidget {
         text = 'No motor';
         pillColor = Colors.orange;
         break;
+      case HapticTrackStatus.jioSaavnOnly:
+        text = 'JioSaavn only';
+        pillColor = Colors.amber.shade700;
+        break;
       case HapticTrackStatus.unavailable:
         text = 'Stream pending';
         pillColor = Colors.grey;
@@ -419,6 +474,8 @@ class _StatusPill extends StatelessWidget {
       ),
       child: Text(
         text,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
         style: TextStyle(
           fontSize: 10.5,
           fontWeight: FontWeight.w700,
@@ -579,18 +636,22 @@ void showMusicHapticsBottomSheet(BuildContext context, Color accent) {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Row(
+                            Wrap(
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              spacing: 8,
+                              runSpacing: 4,
                               children: [
                                 const Text(
                                   'Music Haptics',
                                   style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
                                 ),
-                                const SizedBox(width: 8),
                                 _StatusPill(status: status, enabled: settings.enabled, accent: accent),
                               ],
                             ),
                             Text(
-                              'Bass-synced tactile feedback',
+                              settings.enabled && status?.status == HapticTrackStatus.jioSaavnOnly
+                                  ? 'Only available for JioSaavn songs'
+                                  : 'Bass-synced tactile feedback',
                               style: TextStyle(
                                 fontSize: 12.5,
                                 color: (isDark ? Colors.white : Colors.black).withValues(alpha: 0.56),

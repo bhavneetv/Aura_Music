@@ -1482,16 +1482,18 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> with Ticker
       lyricsText: lyricsText,
       forceRefresh: forceRefresh,
     ).then((summary) {
+      if (!mounted) return;
       final currentTrackId = ref.read(playbackProvider).currentTrack?.id;
-      if (mounted && _lastSummaryTrackId == activeTrackId && currentTrackId == activeTrackId) {
+      if (_lastSummaryTrackId == activeTrackId && currentTrackId == activeTrackId) {
         setState(() {
           _songSummary = summary;
           _isSummaryLoading = false;
         });
       }
     }).catchError((_) {
+      if (!mounted) return;
       final currentTrackId = ref.read(playbackProvider).currentTrack?.id;
-      if (mounted && _lastSummaryTrackId == activeTrackId && currentTrackId == activeTrackId) {
+      if (_lastSummaryTrackId == activeTrackId && currentTrackId == activeTrackId) {
         setState(() => _isSummaryLoading = false);
       }
     });
@@ -1499,7 +1501,9 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> with Ticker
 
   Widget _buildSongSummarySection(Track track, bool isDark, Color accentColor) {
     if (_lastSummaryTrackId != track.id) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _fetchSongSummary(track, forceRefresh: false));
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _fetchSongSummary(track, forceRefresh: false);
+      });
     }
 
     return Padding(

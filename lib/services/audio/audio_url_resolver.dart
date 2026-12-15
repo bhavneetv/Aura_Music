@@ -37,7 +37,7 @@ class AudioUrlResolver {
     print('[AURA-RESOLVER] resolveAudioUrl for: "${track.title}" (id: ${track.id}) forceFresh=$forceFresh');
 
     // Strategy 1: Direct Song ID lookup on official JioSaavn API with DES decryption
-    if (track.id.isNotEmpty) {
+    if (track.id.isNotEmpty && !track.id.startsWith('yt_')) {
       final songByIdUrl = await _tryGetSongById(track.id);
       if (songByIdUrl != null) {
         print('[AURA-RESOLVER] Strategy 1 SUCCESS: Got live decrypted URL from song ID lookup');
@@ -81,21 +81,27 @@ class AudioUrlResolver {
     return null;
   }
 
-  /// Resolves audio URLs for a list of tracks (batch).
-  Future<List<Track>> resolveAll(List<Track> tracks) async {
+  /// Resolves audio URLs for a list of tracks in bounded parallel batches.
+  Future<List<Track>> resolveAll(List<Track> tracks, {int concurrency = 4}) async {
     if (tracks.isEmpty) return [];
-    final List<Track> resolved = [];
-    for (final track in tracks) {
-      if (_isDirectCdnLink(track.audioUrl) && !track.audioUrl.contains('_320.')) {
-        resolved.add(track);
-      } else {
-        final url = await resolveAudioUrl(track);
-        if (url != null) {
-          resolved.add(track.copyWith(audioUrl: url));
-        } else {
-          resolved.add(track);
-        }
-      }
+    final List<Track> resolved = List<Track>.from(tracks);
+    for (int start = 0; start < tracks.length; start += concurrency) {
+      final end = (start + concurrency < tracks.length) ? start + concurrency : tracks.length;
+      await Future.wait(
+        List.generate(end - start, (offset) async {
+          final i = start + offset;
+          final track = tracks[i];
+          if (_isDirectCdnLink(track.audioUrl) && !track.audioUrl.contains('_320.')) {
+            return;
+          }
+          try {
+            final url = await resolveAudioUrl(track).timeout(const Duration(seconds: 6));
+            if (url != null && url.isNotEmpty) {
+              resolved[i] = track.copyWith(audioUrl: url);
+            }
+          } catch (_) {}
+        }),
+      );
     }
     return resolved;
   }
@@ -201,8 +207,14 @@ class AudioUrlResolver {
             }
             if (data is Map && data['songs'] is Map && data['songs']['data'] is List) {
               final songList = data['songs']['data'] as List;
+              final targetTitle = track.title.trim().toLowerCase();
+              final targetWords = _extractWords(targetTitle);
               for (final item in songList) {
                 if (item is Map && item['id'] != null) {
+                  final itemName = (item['title']?.toString() ?? item['name']?.toString() ?? '').toLowerCase();
+                  if (itemName.isNotEmpty && !_titlesMatch(targetTitle, targetWords, itemName)) {
+                    continue;
+                  }
                   final matchedId = item['id'].toString();
                   final url = await _tryGetSongById(matchedId);
                   if (url != null && !candidates.contains(url)) {

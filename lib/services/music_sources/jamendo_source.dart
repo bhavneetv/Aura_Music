@@ -269,7 +269,11 @@ class JamendoSource implements MusicSource {
       }
     }
 
-    if (activeGenre.isNotEmpty) {
+    if (activeGenre.isNotEmpty &&
+        activeGenre != 'YOUTUBE' &&
+        activeGenre != 'INDIAN' &&
+        activeGenre != 'UNKNOWN' &&
+        activeGenre != 'MUSIC') {
       queryPool.add(activeGenre.toLowerCase());
     }
     if (activeArtist.isNotEmpty) {
@@ -362,13 +366,21 @@ class JamendoSource implements MusicSource {
 
   @override
   Future<List<Track>> getContextualRecommendations(Track currentTrack) async {
-    final genre = currentTrack.genre.trim().toUpperCase();
+    final rawGenre = currentTrack.genre.trim().toUpperCase();
+    final isRealGenre = rawGenre.isNotEmpty &&
+        rawGenre != 'INDIAN' &&
+        rawGenre != 'UNKNOWN' &&
+        rawGenre != 'YOUTUBE' &&
+        rawGenre != 'MUSIC';
+    final preferredLangs = StorageService.getPreferredLanguages();
+    final fallbackLang = preferredLangs.isNotEmpty ? preferredLangs.first.trim().toUpperCase() : '';
+    final genre = isRealGenre ? rawGenre : fallbackLang;
     final lowerGenre = genre.toLowerCase();
     final artist = currentTrack.artist.split(',').first.trim();
     final album = currentTrack.album.trim();
 
     final queries = <String>[];
-    if (genre.isNotEmpty && genre != 'INDIAN' && genre != 'UNKNOWN') {
+    if (genre.isNotEmpty) {
       if (artist.isNotEmpty && artist != 'Unknown Artist') {
         queries.add('$artist $lowerGenre songs');
       }
@@ -378,7 +390,7 @@ class JamendoSource implements MusicSource {
       if (artist.isNotEmpty && artist != 'Unknown Artist') {
         queries.add('$artist songs');
       }
-      if (album.isNotEmpty && album != 'Single') {
+      if (album.isNotEmpty && album != 'Single' && album.toLowerCase() != 'youtube') {
         queries.add(album);
       }
     }

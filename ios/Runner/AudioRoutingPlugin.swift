@@ -56,6 +56,8 @@ public class AudioRoutingPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
             result(success)
         case "setVirtual3dSound":
             result(true)
+        case "setEqualizerParams":
+            result(true)
         default:
             result(FlutterMethodNotImplemented)
         }

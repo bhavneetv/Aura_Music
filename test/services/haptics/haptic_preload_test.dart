@@ -70,5 +70,34 @@ void main() {
 
       expect(upcoming.map((t) => t.id).toList(), equals(['c', 'a']));
     });
+
+    test('skips YouTube tracks when checking haptics support and preloading', () {
+      final ytTrack = Track(
+        id: 'yt_abc123',
+        title: 'YT Track',
+        artist: 'Artist',
+        album: 'YouTube',
+        duration: '3:00',
+        artworkUrl: '',
+        audioUrl: 'https://rr1.googlevideo.com/videoplayback?itag=140',
+        genre: 'YouTube',
+        source: 'youtube',
+        youtubeVideoId: 'abc123',
+      );
+      final saavnTrack = _track('saavn_1');
+
+      expect(MusicHapticsCoordinator.isTrackSupportedForHaptics(ytTrack), isFalse);
+      expect(MusicHapticsCoordinator.isTrackSupportedForHaptics(saavnTrack), isTrue);
+
+      final queue = [_track('cur'), ytTrack, saavnTrack];
+      final upcoming = MusicHapticsCoordinator.resolveUpcomingTracks(
+        queue: queue,
+        currentIndex: 0,
+        repeatAll: false,
+        activeTrackId: 'cur',
+        limit: 2,
+      );
+      expect(upcoming.map((t) => t.id).toList(), equals(['saavn_1']));
+    });
   });
 }

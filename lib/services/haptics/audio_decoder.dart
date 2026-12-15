@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import '../../models/track.dart';
+import '../audio/youtube_stream_proxy.dart';
 import '../music_sources/source_manager.dart';
 import '../storage/storage_service.dart';
 
@@ -85,11 +86,15 @@ class AudioDecoder {
         return null;
       }
 
+      final downloadUrl = YouTubeStreamProxy.needsProxy(streamUrl)
+          ? await YouTubeStreamProxy.instance.getPlayableUrl(streamUrl)
+          : streamUrl;
+
       final tempAudioPath = '${workDir.path}/${safeId}_${DateTime.now().millisecondsSinceEpoch}.audio';
       tempFilesToDelete.add(tempAudioPath);
 
       await _dio.download(
-        streamUrl,
+        downloadUrl,
         tempAudioPath,
         cancelToken: cancelToken,
         options: Options(

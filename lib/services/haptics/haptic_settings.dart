@@ -139,6 +139,7 @@ class HapticSettingsNotifier extends Notifier<HapticSettings> {
       intensity: 0.68,
       bassSensitivity: 1.0,
       syncOffsetMs: 0,
+      playInBackground: false,
     );
     await state.save();
   }

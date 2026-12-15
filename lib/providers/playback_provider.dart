@@ -234,8 +234,21 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
   StreamSubscription? _stateSub;
   StreamSubscription? _posSub;
   StreamSubscription? _durSub;
+  StreamSubscription? _errorSub;
   Timer? _sleepTimer;
   Timer? _watchdogTimer;
+  DateTime? _transitionStartedAt;
+  String? _lastPrematureRetryTrackId;
+
+  /// Returns true when ExoPlayer/AVPlayer reports `completed` immediately near
+  /// the start of a normal-length track — indicating a failed/dropped stream
+  /// rather than a song genuinely finishing.
+  static bool isPrematureCompletion({
+    required Duration position,
+    required Duration totalDuration,
+  }) {
+    return totalDuration.inSeconds > 15 && position.inSeconds < 2;
+  }
 
   bool _isCrossfading = false;
   bool _isTransitioning = false;
@@ -328,8 +341,13 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
         StatsService.instance.onPlaybackProgress(state.currentTrack!, pos, dur);
       }
 
-      // Preload next track audio immediately as soon as track starts playing for zero-latency gapless & crossfade playback
-      if (state.isPlaying && !_isTransitioning && pos.inSeconds >= 2 && !_isNextTrackPreloaded) {
+      // Confirm real playback progressed before resetting consecutive failure counter.
+      if (state.isPlaying && pos.inSeconds >= 2 && _consecutiveAutoSkips > 0) {
+        _consecutiveAutoSkips = 0;
+      }
+
+      // Preload next track audio only after fresh URLs have had a moment to resolve.
+      if (state.isPlaying && !_isTransitioning && pos.inSeconds >= 4 && !_isNextTrackPreloaded) {
         final nextIdx = state.currentIndex + 1;
         if (nextIdx < state.queue.length) {
           final rawNextTrack = state.queue[nextIdx];
@@ -409,23 +427,51 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
           );
           return;
         }
-        if (state.currentTrack != null) {
-          StatsService.instance.onSongCompleted(state.currentTrack!);
-        }
         final currentNonce = _playbackNonce;
-        if (currentNonce != _lastCompletedNonce) {
-          _lastCompletedNonce = currentNonce;
-          _isCrossfading = false; // Reset crossfade flag when a track reaches completion
+        if (currentNonce == _lastCompletedNonce) return;
+        _lastCompletedNonce = currentNonce;
+
+        final track = state.currentTrack;
+        if (track != null &&
+            isPrematureCompletion(
+              position: state.currentPosition,
+              totalDuration: state.totalDuration,
+            )) {
           _handler.logPlaybackEvent(
-            eventName: 'AUTO_ADVANCE_TRIGGERED',
-            error: 'nonce=$currentNonce, _isTransitioning=$_isTransitioning',
+            eventName: 'PREMATURE_COMPLETION_DETECTED',
+            currentTrackId: track.id,
+            error: 'pos=${state.currentPosition.inMilliseconds}ms, dur=${state.totalDuration.inMilliseconds}ms, nonce=$currentNonce',
           );
-          nextTrack(isAutoAdvance: true);
+          _handleActivePlaybackFailure(track, currentNonce);
+          return;
         }
+
+        if (track != null) {
+          StatsService.instance.onSongCompleted(track);
+        }
+        _isCrossfading = false; // Reset crossfade flag when a track reaches completion
+        _handler.logPlaybackEvent(
+          eventName: 'AUTO_ADVANCE_TRIGGERED',
+          error: 'nonce=$currentNonce, _isTransitioning=$_isTransitioning',
+        );
+        nextTrack(isAutoAdvance: true);
       }
     });
 
-    // 4. Setup Playback Health Watchdog Timer (diagnostic logging only)
+    // 3b. Listen to active player errors emitted asynchronously during playback.
+    _errorSub = _handler.activeErrorStream.listen((errMsg) {
+      if (_isTransitioning) return;
+      final track = state.currentTrack;
+      if (track == null) return;
+      _handler.logPlaybackEvent(
+        eventName: 'ACTIVE_PLAYER_ERROR_RECEIVED',
+        currentTrackId: track.id,
+        error: errMsg,
+      );
+      _handleActivePlaybackFailure(track, _playbackNonce);
+    });
+
+    // 4. Setup Playback Health Watchdog Timer (diagnostic logging + recovery)
     _watchdogTimer = Timer.periodic(const Duration(seconds: 5), (timer) {
       _checkPlaybackHealth();
     });
@@ -438,6 +484,7 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
       _posSub?.cancel();
       _durSub?.cancel();
       _stateSub?.cancel();
+      _errorSub?.cancel();
       _sleepTimer?.cancel();
       _watchdogTimer?.cancel();
     });
@@ -466,14 +513,86 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
     }
   }
 
-  /// Playback Health Watchdog: logs warnings if playback appears stuck, and after 15s
-  /// triggers automatic audio session recovery without advancing the queue or requiring force-close.
+  void _beginTransition() {
+    _isTransitioning = true;
+    _transitionStartedAt = DateTime.now();
+  }
+
+  void _endTransition(int myNonce) {
+    if (myNonce == _playbackNonce) {
+      _isTransitioning = false;
+      _transitionStartedAt = null;
+    }
+  }
+
+  /// Handles mid-play or premature-completion failures: tries one fresh URL/YouTube
+  /// recovery on the track before counting against the 3-skip circuit breaker.
+  Future<void> _handleActivePlaybackFailure(Track track, int expectedNonce) async {
+    if (expectedNonce != _playbackNonce || _isTransitioning) return;
+
+    if (_lastPrematureRetryTrackId != track.id) {
+      _lastPrematureRetryTrackId = track.id;
+      _beginTransition();
+      try {
+        SourceManager.instance.invalidateStreamCache(track);
+        final isYT = track.isYouTube || track.youtubeVideoId != null || track.id.startsWith('yt_');
+        String? freshUrl = isYT
+            ? await SourceManager.instance.getFreshStreamUrl(track)
+            : await SourceManager.instance.getStreamUrl(track);
+        if (expectedNonce != _playbackNonce) return;
+
+        if ((freshUrl == null || freshUrl == track.audioUrl) && !isYT) {
+          freshUrl = await _findYouTubeFallbackUrl(track);
+          if (expectedNonce != _playbackNonce) return;
+        }
+
+        if (freshUrl != null && freshUrl.isNotEmpty) {
+          final recoveredTrack = track.copyWith(audioUrl: freshUrl);
+          await _handler.playTrack(recoveredTrack);
+          if (expectedNonce != _playbackNonce) return;
+          state = state.copyWith(
+            currentTrack: recoveredTrack,
+            status: PlaybackStatus.playing,
+            isPlaying: true,
+          );
+          return;
+        }
+      } catch (e) {
+        _handler.logPlaybackEvent(
+          eventName: 'PREMATURE_RECOVERY_FAILED',
+          currentTrackId: track.id,
+          error: e.toString(),
+        );
+      } finally {
+        _endTransition(expectedNonce);
+      }
+    }
+
+    state = state.copyWith(status: PlaybackStatus.error, isPlaying: false);
+    _scheduleFailureAutoSkip(track.id, expectedNonce);
+  }
+
+  /// Playback Health Watchdog: logs warnings if playback appears stuck, breaks hung
+  /// transitions > 18s, and triggers audio session recovery without advancing queue.
   void _checkPlaybackHealth() {
     final track = state.currentTrack;
     if (track == null) return;
 
     final now = DateTime.now();
-    
+
+    if (_isTransitioning && _transitionStartedAt != null) {
+      final transitionElapsed = now.difference(_transitionStartedAt!);
+      if (transitionElapsed.inSeconds >= 18) {
+        _handler.logPlaybackEvent(
+          eventName: 'WATCHDOG_HUNG_TRANSITION_CLEARED',
+          currentTrackId: track.id,
+          error: 'Transition hung for ${transitionElapsed.inSeconds}s. Resetting _isTransitioning.',
+        );
+        _isTransitioning = false;
+        _transitionStartedAt = null;
+      }
+    }
+
     if (state.playRequested && state.isPlaying) {
       final currentPos = state.currentPosition;
       if (_lastPosition != null && _lastPosition == currentPos) {
@@ -537,9 +656,6 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
         Track? curr;
         if (tracks.isNotEmpty && idx >= 0 && idx < tracks.length) {
           curr = tracks[idx];
-          
-          final posMs = StorageService.getSetting('playback_pos_${curr.id}', defaultValue: 0) as int;
-          _handler.player.seek(Duration(milliseconds: posMs));
         }
 
         _handler.player.setSpeed(speed);
@@ -759,7 +875,8 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
     }
 
     _consecutiveAutoSkips = 0;
-    _isTransitioning = true;
+    _lastPrematureRetryTrackId = null;
+    _beginTransition();
     final myNonce = ++_playbackNonce;
 
     state = state.copyWith(
@@ -776,7 +893,7 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
     try {
       await _streamTrack(targetTrack, nonce: myNonce);
     } finally {
-      _isTransitioning = false;
+      _endTransition(myNonce);
     }
   }
 
@@ -789,10 +906,11 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
 
     if (resetCircuitBreaker) {
       _consecutiveAutoSkips = 0;
+      _lastPrematureRetryTrackId = null;
     }
     final myNonce = nonce ?? ++_playbackNonce;
     if (nonce == null) {
-      _isTransitioning = true;
+      _beginTransition();
     }
 
     final targetTrack = _resolveSingleTrackWithLocalDownload(state.queue[index]);
@@ -810,7 +928,7 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
       await _streamTrack(targetTrack, nonce: myNonce);
     } finally {
       if (nonce == null) {
-        _isTransitioning = false;
+        _endTransition(myNonce);
       }
     }
   }
@@ -873,7 +991,8 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
     newSources[resolvedTrack.id] = QueueSource.user;
     
     _consecutiveAutoSkips = 0;
-    _isTransitioning = true;
+    _lastPrematureRetryTrackId = null;
+    _beginTransition();
     final myNonce = ++_playbackNonce;
 
     state = state.copyWith(
@@ -890,7 +1009,7 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
     try {
       await _streamTrack(resolvedTrack, nonce: myNonce);
     } finally {
-      _isTransitioning = false;
+      _endTransition(myNonce);
     }
   }
 
@@ -959,6 +1078,26 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
       }
     }
 
+    // Cross-source safety net before failing: if primary source failed to resolve a URL,
+    // immediately try the alternate source (JioSaavn for YouTube tracks, or YouTube for JioSaavn).
+    if (audioUrl.isEmpty) {
+      print('[AURA-PLAY] Primary resolution returned empty URL for "${track.title}", trying cross-source fallback...');
+      final fallbackUrl = isYouTubeTrack
+          ? await _findJioSaavnFallbackUrl(track)
+          : await _findYouTubeFallbackUrl(track);
+      if (nonce != _playbackNonce) return;
+      if (fallbackUrl != null && fallbackUrl.isNotEmpty) {
+        audioUrl = fallbackUrl;
+        track = track.copyWith(audioUrl: audioUrl);
+        final updatedQueue = List<Track>.from(state.queue);
+        if (state.currentIndex >= 0 && state.currentIndex < updatedQueue.length) {
+          updatedQueue[state.currentIndex] = track;
+        }
+        state = state.copyWith(queue: updatedQueue, currentTrack: track);
+        await _saveQueue();
+      }
+    }
+
     if (audioUrl.isNotEmpty) {
       try {
         await StorageService.addListeningHistory(track, state.currentPosition.inSeconds.toDouble());
@@ -977,7 +1116,6 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
         }
 
         _trackLoadRetries = 0;
-        _consecutiveAutoSkips = 0;
         state = state.copyWith(
           status: PlaybackStatus.playing,
           isPlaying: true,
@@ -990,8 +1128,8 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
         ensureUpcomingRecommendations();
       } catch (e) {
         print('[AURA-PLAY] Initial playback failed for "${track.title}": $e');
-        if (e.toString().contains('Loading interrupted')) return;
         if (nonce != _playbackNonce) return;
+        if (e.toString().contains('Loading interrupted') && nonce != _playbackNonce) return;
 
         _trackLoadRetries++;
         if (_trackLoadRetries > 2) {
@@ -1013,12 +1151,14 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
               : await SourceManager.instance.getStreamUrl(track);
           if (nonce != _playbackNonce) return;
 
-          // If JioSaavn URL failed to stream (e.g., CDN 403/404), try YouTube match fallback.
-          if ((resolvedUrl == null || resolvedUrl == audioUrl) && !isYouTubeTrack) {
-            final ytFallback = await _findYouTubeFallbackUrl(track);
+          // Cross-source fallback if primary URL failed to play (e.g., 403/timeout).
+          if (resolvedUrl == null || resolvedUrl == audioUrl) {
+            final fallbackUrl = isYouTubeTrack
+                ? await _findJioSaavnFallbackUrl(track)
+                : await _findYouTubeFallbackUrl(track);
             if (nonce != _playbackNonce) return;
-            if (ytFallback != null && ytFallback.isNotEmpty) {
-              resolvedUrl = ytFallback;
+            if (fallbackUrl != null && fallbackUrl.isNotEmpty) {
+              resolvedUrl = fallbackUrl;
             }
           }
 
@@ -1030,11 +1170,11 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
             
             if (nonce != _playbackNonce) return;
 
+            _trackLoadRetries = 0;
             final updatedQueue = List<Track>.from(state.queue);
             if (state.currentIndex >= 0 && state.currentIndex < updatedQueue.length) {
               updatedQueue[state.currentIndex] = resolvedTrack;
             }
-            _consecutiveAutoSkips = 0;
             state = state.copyWith(
               queue: updatedQueue, 
               currentTrack: resolvedTrack,
@@ -1096,6 +1236,17 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
       if (ytMatches.isNotEmpty) {
         return await SourceManager.instance.youTube.getFreshStreamUrl(ytMatches.first);
       }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Finds a JioSaavn CDN audio stream fallback for a failing YouTube track.
+  Future<String?> _findJioSaavnFallbackUrl(Track track) async {
+    try {
+      return await AudioUrlResolver.instance.resolveAudioUrl(
+        track.copyWith(id: '', source: 'jiosaavn', audioUrl: ''),
+        forceFresh: true,
+      );
     } catch (_) {}
     return null;
   }
@@ -1518,9 +1669,10 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
 
     if (!isFailureSkip) {
       _consecutiveAutoSkips = 0;
+      _lastPrematureRetryTrackId = null;
     }
 
-    _isTransitioning = true;
+    _beginTransition();
     final myNonce = ++_playbackNonce;
 
     _handler.logPlaybackEvent(
@@ -1687,15 +1839,17 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
         await jumpToQueueIndex(nextIdx, nonce: myNonce, resetCircuitBreaker: !isFailureSkip);
       }
     } finally {
-      _isTransitioning = false;
+      _endTransition(myNonce);
       if (isCrossfade) _isCrossfading = false;
     }
   }
 
   Future<void> previousTrack() async {
     if (state.queue.isEmpty) return;
-    
-    _isTransitioning = true;
+
+    _consecutiveAutoSkips = 0;
+    _lastPrematureRetryTrackId = null;
+    _beginTransition();
     final myNonce = ++_playbackNonce;
     
     _handler.logPlaybackEvent(
@@ -1719,7 +1873,7 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
       await jumpToQueueIndex(prevIdx, nonce: myNonce);
     } finally {
       _lock.release();
-      _isTransitioning = false;
+      _endTransition(myNonce);
     }
   }
 

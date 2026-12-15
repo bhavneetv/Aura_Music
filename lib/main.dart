@@ -15,6 +15,7 @@ import 'services/auth/auth_service.dart';
 import 'services/voice/voice_assistant_service.dart';
 import 'services/quick_actions/quick_actions_service.dart';
 import 'services/widget/home_widget_service.dart';
+import 'services/audio/equalizer_service.dart';
 import 'services/audio/spatial_audio_service.dart';
 import 'providers/music_haptics_provider.dart';
 import 'package:firebase_core/firebase_core.dart';
@@ -61,6 +62,7 @@ void main() async {
   await AppVersionService.init();
   await HomeWidgetService.init();
   await SpatialAudioService.init();
+  await EqualizerService.init();
   
   _audioHandlerInstance ??= await initAudioHandler();
 

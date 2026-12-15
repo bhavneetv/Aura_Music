@@ -7,6 +7,7 @@ import '../storage/storage_service.dart';
 import 'music_source.dart';
 import 'jamendo_source.dart';
 import 'youtube_source.dart';
+import '../audio/audio_url_resolver.dart';
 import '../recommendation/recommendation_engine.dart';
 
 class FallbackEvent {
@@ -147,22 +148,29 @@ class SourceManager implements MusicSource {
     }
   }
 
-  /// Interleaves primary and secondary track lists while deduplicating by normalized title.
-  List<Track> _interleaveAndDedupe(List<Track> primary, List<Track> secondary) {
+  /// Interleaves primary (reliable CDN) and secondary track lists at [primaryPerSecondary]:1
+  /// while deduplicating by normalized title+artist so queues stay resilient.
+  List<Track> _interleaveAndDedupe(
+    List<Track> primary,
+    List<Track> secondary, {
+    int primaryPerSecondary = 2,
+  }) {
     final results = <Track>[];
     final seenTitles = <String>{};
-    final maxLen = math.max(primary.length, secondary.length);
+    int pIdx = 0;
+    int sIdx = 0;
 
-    for (int i = 0; i < maxLen; i++) {
-      if (i < primary.length) {
-        final t = primary[i];
-        final key = '${t.title.toLowerCase().trim()}_${t.artist.split(',').first.toLowerCase().trim()}';
-        if (seenTitles.add(key)) results.add(t);
+    void addIfUnique(Track t) {
+      final key = '${t.title.toLowerCase().trim()}_${t.artist.split(',').first.toLowerCase().trim()}';
+      if (seenTitles.add(key)) results.add(t);
+    }
+
+    while (pIdx < primary.length || sIdx < secondary.length) {
+      for (int k = 0; k < primaryPerSecondary && pIdx < primary.length; k++) {
+        addIfUnique(primary[pIdx++]);
       }
-      if (i < secondary.length) {
-        final t = secondary[i];
-        final key = '${t.title.toLowerCase().trim()}_${t.artist.split(',').first.toLowerCase().trim()}';
-        if (seenTitles.add(key)) results.add(t);
+      if (sIdx < secondary.length) {
+        addIfUnique(secondary[sIdx++]);
       }
     }
     return results;
@@ -259,8 +267,19 @@ class SourceManager implements MusicSource {
     final mode = currentMode;
     print('[AURA-SM] getStreamUrl for "${track.title}" (source: ${track.source}, mode: ${mode.name})');
 
-    // If track is explicitly from YouTube, always resolve via YouTube
+    // Hybrid mode: check if JioSaavn has an exact full-length match first (no 1MB YouTube cap),
+    // otherwise resolve directly from YouTube InnerTube + chunked stream proxy.
     if (track.isYouTube) {
+      if (mode == SourceMode.hybrid) {
+        try {
+          final saavnMatchUrl = await AudioUrlResolver.instance
+              .resolveAudioUrl(track.copyWith(id: '', source: 'jiosaavn', audioUrl: ''), forceFresh: true)
+              .timeout(const Duration(seconds: 4));
+          if (saavnMatchUrl != null && saavnMatchUrl.isNotEmpty) {
+            return saavnMatchUrl;
+          }
+        } catch (_) {}
+      }
       return await _youTube.getStreamUrl(track);
     }
 
@@ -279,7 +298,7 @@ class SourceManager implements MusicSource {
     try {
       final jioUrl = await _jioSaavn
           .getStreamUrl(track)
-          .timeout(const Duration(seconds: 6));
+          .timeout(const Duration(seconds: 8));
       if (jioUrl != null && jioUrl.isNotEmpty) {
         return jioUrl;
       }
@@ -310,11 +329,20 @@ class SourceManager implements MusicSource {
   /// Always resolves a fresh stream URL (bypasses cache).
   /// Critical for YouTube tracks where cached URLs expire and cause 403 errors.
   Future<String?> getFreshStreamUrl(Track track) async {
+    final mode = currentMode;
     if (track.isYouTube) {
+      if (mode == SourceMode.hybrid) {
+        try {
+          final saavnMatchUrl = await AudioUrlResolver.instance
+              .resolveAudioUrl(track.copyWith(id: '', source: 'jiosaavn', audioUrl: ''), forceFresh: true)
+              .timeout(const Duration(seconds: 4));
+          if (saavnMatchUrl != null && saavnMatchUrl.isNotEmpty) {
+            return saavnMatchUrl;
+          }
+        } catch (_) {}
+      }
       return await _youTube.getFreshStreamUrl(track);
     }
-
-    final mode = currentMode;
     if (mode == SourceMode.youtube) {
       // For non-YouTube tracks in YT-only mode, search YouTube fresh
       return await _resolveViaYouTubeFallbackFresh(track);
