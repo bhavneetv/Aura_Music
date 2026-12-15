@@ -33,11 +33,21 @@ class MyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler, Wi
     userAgent: _browserUserAgent,
     handleAudioSessionActivation: false,
     handleInterruptions: false,
+    audioLoadConfiguration: AudioLoadConfiguration(
+      darwinLoadControl: DarwinLoadControl(
+        automaticallyWaitsToMinimizeStalling: false,
+      ),
+    ),
   );
   final AudioPlayer _playerB = AudioPlayer(
     userAgent: _browserUserAgent,
     handleAudioSessionActivation: false,
     handleInterruptions: false,
+    audioLoadConfiguration: AudioLoadConfiguration(
+      darwinLoadControl: DarwinLoadControl(
+        automaticallyWaitsToMinimizeStalling: false,
+      ),
+    ),
   );
   late AudioPlayer _activePlayer;
   late AudioPlayer _fadePlayer;
@@ -329,6 +339,9 @@ class MyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler, Wi
   static Map<String, String>? _getHeadersForUrl(String url) {
     if (kIsWeb) return null;
     if (url.contains('saavncdn.com') || url.contains('jiosaavn.com')) {
+      if (Platform.isIOS) {
+        return const {'Referer': 'https://www.jiosaavn.com/'};
+      }
       return _cdnHeaders;
     }
     // YouTube (googlevideo.com) and other external sources fail with 403 Forbidden if JioSaavn referer is passed

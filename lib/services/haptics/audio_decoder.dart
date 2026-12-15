@@ -90,18 +90,21 @@ class AudioDecoder {
           ? await YouTubeStreamProxy.instance.getPlayableUrl(streamUrl)
           : streamUrl;
 
-      final tempAudioPath = '${workDir.path}/${safeId}_${DateTime.now().millisecondsSinceEpoch}.audio';
+      final ext = _inferAudioExtension(streamUrl);
+      final tempAudioPath = '${workDir.path}/${safeId}_${DateTime.now().millisecondsSinceEpoch}$ext';
       tempFilesToDelete.add(tempAudioPath);
+
+      final headers = <String, String>{
+        'User-Agent': _browserUserAgent,
+        if (streamUrl.contains('saavncdn.com') || streamUrl.contains('jiosaavn.com'))
+          'Referer': 'https://www.jiosaavn.com/',
+      };
 
       await _dio.download(
         downloadUrl,
         tempAudioPath,
         cancelToken: cancelToken,
-        options: Options(
-          headers: const <String, String>{
-            'User-Agent': _browserUserAgent,
-          },
-        ),
+        options: Options(headers: headers),
       );
 
       final downloaded = File(tempAudioPath);
@@ -182,6 +185,14 @@ class AudioDecoder {
       }
     } catch (_) {}
     return null;
+  }
+
+  static String _inferAudioExtension(String url) {
+    final lower = url.toLowerCase();
+    for (final ext in const ['.m4a', '.mp4', '.mp3', '.aac', '.wav', '.ogg', '.flac']) {
+      if (lower.contains(ext)) return ext;
+    }
+    return '.m4a';
   }
 
   static String _sanitizeFileName(String raw) {
