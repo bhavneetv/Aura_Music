@@ -1,10 +1,10 @@
 import 'package:flutter/services.dart';
 
 class AppVersionService {
-  static String releaseTag = 'v7.1';
-  static String versionName = '7.1';
-  static String versionCode = '71';
-  static String releaseName = 'Aura Music v7.1';
+  static String releaseTag = 'v8.0';
+  static String versionName = '8.0';
+  static String versionCode = '80';
+  static String releaseName = 'Aura Music v8.0';
 
   static Future<void> init() async {
     try {
