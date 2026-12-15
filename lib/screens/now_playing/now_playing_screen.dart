@@ -24,6 +24,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import '../splash/splash_screen.dart';
 import '../equalizer/equalizer_screen.dart';
+import '../settings/widgets/music_haptics_settings_card.dart';
 import 'lyrics_screen.dart';
 import '../../services/auth/auth_service.dart';
 import '../../services/playlist/playlist_repository.dart';
@@ -2437,6 +2438,10 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> with Ticker
                           ),
                         ),
                       ),
+                      MusicHapticsQuickButton(
+                        accentColor: accentColor,
+                        idleColor: Colors.white70,
+                      ),
                       IconButton(
                         icon: const Icon(Icons.more_horiz_rounded, color: Colors.white, size: 24),
                         onPressed: () => _showQueueBottomSheet(state, notifier),
@@ -2682,6 +2687,10 @@ class _NowPlayingScreenState extends ConsumerState<NowPlayingScreen> with Ticker
                       Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
+                          MusicHapticsQuickButton(
+                            accentColor: accentColor,
+                            idleColor: textColor.withValues(alpha: 0.8),
+                          ),
                           Consumer(
                             builder: (context, ref, child) {
                               final syncSession = ref.watch(multiDeviceSyncProvider).session;

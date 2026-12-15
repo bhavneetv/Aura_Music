@@ -16,6 +16,7 @@ import '../../services/version/version_service.dart';
 import '../../models/source_mode.dart';
 import '../../providers/music_source_mode_provider.dart';
 import 'widgets/firebase_settings_widgets.dart';
+import 'widgets/music_haptics_settings_card.dart';
 import 'widgets/storage_usage_widget.dart';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -352,6 +353,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             ),
           ],
         ),
+        const SizedBox(height: 12),
+        MusicHapticsSettingsCard(accent: accent),
 
         // ── Downloads & offline ────────────────────────────────
         _sectionLabel('Downloads & offline'),

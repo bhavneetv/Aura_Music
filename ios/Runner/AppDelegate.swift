@@ -62,6 +62,9 @@ import Intents
     if let registrar = self.registrar(forPlugin: "AudioRoutingPlugin") {
       AudioRoutingPlugin.register(with: registrar)
     }
+    if let registrar = self.registrar(forPlugin: "MusicHapticsPlugin") {
+      MusicHapticsPlugin.register(with: registrar)
+    }
 
     // Check for pending Siri queries stored in shared App Group defaults
     checkPendingSiriQuery()

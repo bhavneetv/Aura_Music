@@ -16,6 +16,7 @@ import 'services/voice/voice_assistant_service.dart';
 import 'services/quick_actions/quick_actions_service.dart';
 import 'services/widget/home_widget_service.dart';
 import 'services/audio/spatial_audio_service.dart';
+import 'providers/music_haptics_provider.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'firebase_options.dart';
@@ -85,6 +86,8 @@ class MyApp extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    // Keep Music Haptics coordinator active for the app lifetime.
+    ref.watch(musicHapticsCoordinatorProvider);
     final themeMode = ref.watch(themeModeProvider);
     final customBranding = ref.watch(customizationProvider);
 

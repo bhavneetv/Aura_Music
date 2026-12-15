@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
@@ -5,6 +6,8 @@ import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 import '../storage/storage_service.dart';
 import '../music_sources/source_manager.dart';
+import '../haptics/haptic_settings.dart';
+import '../haptics/haptic_timeline_repository.dart';
 import '../../models/track.dart';
 
 class DownloadTask {
@@ -133,6 +136,16 @@ class DownloadService extends ChangeNotifier {
       _tasks[track.id] = task.copyWith(status: 'completed', progress: 1.0);
       await StorageService.registerDownloadTrack(track, localPath, artworkLocalPath: artPath);
       notifyListeners();
+
+      // Pre-analyze bass/beats in background when Music Haptics is enabled.
+      unawaited(
+        HapticSettings.load().then((settings) {
+          if (settings.enabled) {
+            return HapticTimelineRepository.instance.getOrAnalyze(track);
+          }
+          return null;
+        }).catchError((_) => null),
+      );
       
       // Remove from active task tracker after a delay
       Future.delayed(const Duration(seconds: 3), () {
