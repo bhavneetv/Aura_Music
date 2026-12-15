@@ -64,6 +64,11 @@ class YouTubeSource implements MusicSource {
     'audiobook',
     'speed build',
     'full episode',
+    'poem',
+    'poetry',
+    'recitation',
+    'shayari',
+    'speech',
   ];
 
   static const List<String> _invidiousMirrors = [
@@ -74,12 +79,12 @@ class YouTubeSource implements MusicSource {
   ];
 
   @override
-  Future<List<Track>> searchTracks(String query) async {
+  Future<List<Track>> searchTracks(String query, {String? genreOverride}) async {
     final trimmed = query.trim();
     if (trimmed.isEmpty) return getTrendingTracks();
 
     if (kIsWeb) {
-      return await _searchTracksWeb(trimmed);
+      return await _searchTracksWeb(trimmed, genreOverride: genreOverride);
     }
 
     print('[AURA-YT] Searching YouTube for: "$trimmed"');
@@ -92,7 +97,7 @@ class YouTubeSource implements MusicSource {
       for (final video in searchResults) {
         if (_shouldSkipVideo(video, trimmed)) continue;
 
-        final track = _videoToTrack(video);
+        final track = _videoToTrack(video, genreOverride: genreOverride);
         if (track != null) {
           tracks.add(track);
           if (tracks.length >= 25) break;
@@ -107,7 +112,7 @@ class YouTubeSource implements MusicSource {
     }
   }
 
-  Future<List<Track>> _searchTracksWeb(String query) async {
+  Future<List<Track>> _searchTracksWeb(String query, {String? genreOverride}) async {
     print('[AURA-YT-WEB] Searching via CORS API for: "$query"');
     final dio = Dio(BaseOptions(
       connectTimeout: const Duration(seconds: 5),
@@ -139,7 +144,7 @@ class YouTubeSource implements MusicSource {
               duration: _formatDuration(lengthSeconds),
               artworkUrl: 'https://i.ytimg.com/vi/$videoId/hqdefault.jpg',
               audioUrl: '',
-              genre: 'YouTube',
+              genre: (genreOverride != null && genreOverride.isNotEmpty) ? genreOverride : 'YouTube',
               source: 'youtube',
               youtubeVideoId: videoId,
             ));
@@ -168,11 +173,13 @@ class YouTubeSource implements MusicSource {
   Future<List<Track>> getTrendingTracks() async {
     try {
       final preferredLangs = StorageService.getPreferredLanguages();
-      String query = 'trending music songs';
+      String query = 'latest trending songs';
+      String? genreOverride;
       if (preferredLangs.isNotEmpty) {
-        query = 'trending ${preferredLangs.first} songs';
+        genreOverride = preferredLangs.first.toUpperCase();
+        query = 'latest ${preferredLangs.first} songs';
       }
-      return await searchTracks(query);
+      return await searchTracks(query, genreOverride: genreOverride);
     } catch (e) {
       print('[AURA-YT] getTrendingTracks error: $e');
       return [];
@@ -182,7 +189,15 @@ class YouTubeSource implements MusicSource {
   @override
   Future<List<Track>> getTracksByGenre(String genre) async {
     try {
-      return await searchTracks('$genre songs');
+      final clean = genre.replaceAll(RegExp(r'\bhits\b', caseSensitive: false), '').trim();
+      final effective = clean.isNotEmpty ? clean : genre.trim();
+      final overrideGenre = (effective.toLowerCase() == 'all' || effective.isEmpty)
+          ? null
+          : effective.toUpperCase();
+      final query = overrideGenre == null
+          ? 'latest trending songs'
+          : 'latest $effective songs';
+      return await searchTracks(query, genreOverride: overrideGenre);
     } catch (e) {
       print('[AURA-YT] getTracksByGenre error: $e');
       return [];
@@ -192,15 +207,27 @@ class YouTubeSource implements MusicSource {
   @override
   Future<List<Track>> getDynamicRecommendations() async {
     try {
+      final sessionCtx = StorageService.getSessionContext();
+      final sessionGenre = (sessionCtx['genre'] ?? '').trim();
+      final sessionArtist = (sessionCtx['artist'] ?? '').trim();
+      if (sessionGenre.isNotEmpty && sessionGenre != 'INDIAN' && sessionGenre != 'YOUTUBE') {
+        final query = sessionArtist.isNotEmpty
+            ? '$sessionArtist $sessionGenre songs'
+            : 'latest $sessionGenre songs';
+        return await searchTracks(query, genreOverride: sessionGenre.toUpperCase());
+      }
       final history = StorageService.getListeningHistory();
       if (history.isNotEmpty) {
         final last = history.first;
         final artist = last['artist']?.toString() ?? '';
         final genre = last['genre']?.toString() ?? '';
-        if (artist.isNotEmpty) {
-          return await searchTracks('$artist top songs');
+        final cleanGenre = genre.toUpperCase();
+        if (artist.isNotEmpty && cleanGenre.isNotEmpty && cleanGenre != 'YOUTUBE') {
+          return await searchTracks('$artist $genre songs', genreOverride: cleanGenre);
+        } else if (artist.isNotEmpty) {
+          return await searchTracks('$artist latest songs');
         } else if (genre.isNotEmpty) {
-          return await searchTracks('$genre music');
+          return await searchTracks('latest $genre songs', genreOverride: cleanGenre);
         }
       }
       return await getTrendingTracks();
@@ -212,12 +239,19 @@ class YouTubeSource implements MusicSource {
 
   @override
   Future<List<Track>> getContextualRecommendations(Track currentTrack) async {
+    final cleanGenre = currentTrack.genre.trim().toUpperCase();
+    final hasLang = cleanGenre.isNotEmpty &&
+        cleanGenre != 'YOUTUBE' &&
+        cleanGenre != 'INDIAN' &&
+        cleanGenre != 'UNKNOWN';
+    final genreOverride = hasLang ? cleanGenre : null;
+    final artist = currentTrack.artist.split(',').first.trim();
+
     if (kIsWeb) {
-      final artist = currentTrack.artist.split(',').first.trim();
-      final query = artist.isNotEmpty
-          ? '$artist ${currentTrack.genre} songs'
-          : '${currentTrack.title} similar songs';
-      return await searchTracks(query);
+      final query = artist.isNotEmpty && artist != 'Unknown Artist'
+          ? (hasLang ? '$artist $cleanGenre songs' : '$artist latest songs')
+          : (hasLang ? 'latest $cleanGenre hits' : '${currentTrack.title} similar songs');
+      return await searchTracks(query, genreOverride: genreOverride);
     }
     try {
       // If we have a YouTube video ID, try related videos first
@@ -230,7 +264,7 @@ class YouTubeSource implements MusicSource {
             final tracks = <Track>[];
             for (final rel in related) {
               if (_shouldSkipVideo(rel, '')) continue;
-              final t = _videoToTrack(rel);
+              final t = _videoToTrack(rel, genreOverride: genreOverride);
               if (t != null) {
                 tracks.add(t);
                 if (tracks.length >= 15) break;
@@ -245,12 +279,11 @@ class YouTubeSource implements MusicSource {
         }
       }
 
-      // Fallback: search by artist & genre
-      final artist = currentTrack.artist.split(',').first.trim();
-      final query = artist.isNotEmpty
-          ? '$artist ${currentTrack.genre} songs'
-          : '${currentTrack.title} similar songs';
-      return await searchTracks(query);
+      // Fallback: search by artist & language/genre preserving active track language
+      final query = artist.isNotEmpty && artist != 'Unknown Artist'
+          ? (hasLang ? '$artist $cleanGenre songs' : '$artist latest songs')
+          : (hasLang ? 'latest $cleanGenre hits' : '${currentTrack.title} similar songs');
+      return await searchTracks(query, genreOverride: genreOverride);
     } catch (e) {
       print('[AURA-YT] getContextualRecommendations error: $e');
       return [];
@@ -468,7 +501,7 @@ class YouTubeSource implements MusicSource {
     return false;
   }
 
-  Track? _videoToTrack(Video video) {
+  Track? _videoToTrack(Video video, {String? genreOverride}) {
     final videoId = video.id.value;
     if (videoId.isEmpty) return null;
 
@@ -499,7 +532,7 @@ class YouTubeSource implements MusicSource {
       duration: durationStr,
       artworkUrl: artwork,
       audioUrl: '', // lazily resolved on stream
-      genre: 'YouTube',
+      genre: (genreOverride != null && genreOverride.isNotEmpty) ? genreOverride : 'YouTube',
       source: 'youtube',
       youtubeVideoId: videoId,
     );

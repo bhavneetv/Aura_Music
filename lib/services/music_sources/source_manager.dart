@@ -7,6 +7,7 @@ import '../storage/storage_service.dart';
 import 'music_source.dart';
 import 'jamendo_source.dart';
 import 'youtube_source.dart';
+import '../recommendation/recommendation_engine.dart';
 
 class FallbackEvent {
   final Track originalTrack;
@@ -146,6 +147,27 @@ class SourceManager implements MusicSource {
     }
   }
 
+  /// Interleaves primary and secondary track lists while deduplicating by normalized title.
+  List<Track> _interleaveAndDedupe(List<Track> primary, List<Track> secondary) {
+    final results = <Track>[];
+    final seenTitles = <String>{};
+    final maxLen = math.max(primary.length, secondary.length);
+
+    for (int i = 0; i < maxLen; i++) {
+      if (i < primary.length) {
+        final t = primary[i];
+        final key = '${t.title.toLowerCase().trim()}_${t.artist.split(',').first.toLowerCase().trim()}';
+        if (seenTitles.add(key)) results.add(t);
+      }
+      if (i < secondary.length) {
+        final t = secondary[i];
+        final key = '${t.title.toLowerCase().trim()}_${t.artist.split(',').first.toLowerCase().trim()}';
+        if (seenTitles.add(key)) results.add(t);
+      }
+    }
+    return results;
+  }
+
   @override
   Future<List<Track>> getTrendingTracks() async {
     final mode = currentMode;
@@ -157,15 +179,12 @@ class SourceManager implements MusicSource {
         return await _youTube.getTrendingTracks();
 
       case SourceMode.hybrid:
-        try {
-          final tracks = await _jioSaavn
-              .getTrendingTracks()
-              .timeout(const Duration(seconds: 6));
-          if (tracks.isNotEmpty) return tracks;
-        } catch (e) {
-          print('[AURA-SM] Hybrid trending: JioSaavn failed ($e), trying YouTube');
-        }
-        return await _youTube.getTrendingTracks();
+        final results = await Future.wait([
+          _jioSaavn.getTrendingTracks().timeout(const Duration(seconds: 6)).catchError((_) => <Track>[]),
+          _youTube.getTrendingTracks().timeout(const Duration(seconds: 6)).catchError((_) => <Track>[]),
+        ]);
+        final merged = _interleaveAndDedupe(results[0], results[1]);
+        return merged.isNotEmpty ? merged : results[0];
     }
   }
 
@@ -180,15 +199,12 @@ class SourceManager implements MusicSource {
         return await _youTube.getTracksByGenre(genre);
 
       case SourceMode.hybrid:
-        try {
-          final tracks = await _jioSaavn
-              .getTracksByGenre(genre)
-              .timeout(const Duration(seconds: 6));
-          if (tracks.isNotEmpty) return tracks;
-        } catch (e) {
-          print('[AURA-SM] Hybrid genre: JioSaavn failed ($e), trying YouTube');
-        }
-        return await _youTube.getTracksByGenre(genre);
+        final results = await Future.wait([
+          _jioSaavn.getTracksByGenre(genre).timeout(const Duration(seconds: 6)).catchError((_) => <Track>[]),
+          _youTube.getTracksByGenre(genre).timeout(const Duration(seconds: 6)).catchError((_) => <Track>[]),
+        ]);
+        final merged = _interleaveAndDedupe(results[0], results[1]);
+        return merged.isNotEmpty ? merged : results[0];
     }
   }
 
@@ -203,15 +219,13 @@ class SourceManager implements MusicSource {
         return await _youTube.getDynamicRecommendations();
 
       case SourceMode.hybrid:
-        try {
-          final tracks = await _jioSaavn
-              .getDynamicRecommendations()
-              .timeout(const Duration(seconds: 6));
-          if (tracks.isNotEmpty) return tracks;
-        } catch (e) {
-          print('[AURA-SM] Hybrid dynamic recs: JioSaavn failed ($e), trying YouTube');
-        }
-        return await _youTube.getDynamicRecommendations();
+        final results = await Future.wait([
+          _jioSaavn.getDynamicRecommendations().timeout(const Duration(seconds: 6)).catchError((_) => <Track>[]),
+          _youTube.getDynamicRecommendations().timeout(const Duration(seconds: 6)).catchError((_) => <Track>[]),
+        ]);
+        final merged = _interleaveAndDedupe(results[0], results[1]);
+        if (merged.isEmpty) return results[0];
+        return RecommendationEngine.instance.rankRecommendations(merged);
     }
   }
 
@@ -219,29 +233,25 @@ class SourceManager implements MusicSource {
   Future<List<Track>> getContextualRecommendations(Track currentTrack) async {
     final mode = currentMode;
 
-    if (mode == SourceMode.youtube || currentTrack.isYouTube) {
-      final recs = await _youTube.getContextualRecommendations(currentTrack);
-      if (recs.isNotEmpty) return recs;
-      if (mode == SourceMode.hybrid) {
-        return await _jioSaavn.getContextualRecommendations(currentTrack);
-      }
-      return [];
+    if (mode == SourceMode.youtube) {
+      return await _youTube.getContextualRecommendations(currentTrack);
     }
 
     if (mode == SourceMode.jiosaavn) {
       return await _jioSaavn.getContextualRecommendations(currentTrack);
     }
 
-    // Hybrid with JioSaavn track
-    try {
-      final recs = await _jioSaavn
-          .getContextualRecommendations(currentTrack)
-          .timeout(const Duration(seconds: 6));
-      if (recs.isNotEmpty) return recs;
-    } catch (e) {
-      print('[AURA-SM] Hybrid contextual recs: JioSaavn failed ($e), trying YouTube');
-    }
-    return await _youTube.getContextualRecommendations(currentTrack);
+    // Hybrid: fetch BOTH JioSaavn and YouTube contextual queries in parallel and rank together.
+    final results = await Future.wait([
+      _jioSaavn.getContextualRecommendations(currentTrack).timeout(const Duration(seconds: 6)).catchError((_) => <Track>[]),
+      _youTube.getContextualRecommendations(currentTrack).timeout(const Duration(seconds: 6)).catchError((_) => <Track>[]),
+    ]);
+    final merged = _interleaveAndDedupe(results[0], results[1]);
+    if (merged.isEmpty) return [];
+    return RecommendationEngine.instance.rankRecommendations(
+      merged,
+      currentTrack: currentTrack,
+    );
   }
 
   @override

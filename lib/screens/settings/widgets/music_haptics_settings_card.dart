@@ -184,6 +184,56 @@ class _MusicHapticsControlsBody extends StatelessWidget {
         ),
         const SizedBox(height: 12),
 
+        // 4. Background vibrations toggle + battery/power notice
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: (isDark ? Colors.white : Colors.black).withValues(alpha: 0.04),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: (isDark ? Colors.white : Colors.black).withValues(alpha: 0.06),
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Vibrate in background',
+                      style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                  Switch.adaptive(
+                    value: settings.playInBackground,
+                    activeTrackColor: accent,
+                    onChanged: (v) => notifier.setPlayInBackground(v),
+                  ),
+                ],
+              ),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(
+                    Icons.battery_alert_rounded,
+                    size: 14,
+                    color: Colors.amber.shade700,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      'Keeps music vibrations active when minimized or screen is off (Android). Increases battery power consumption.',
+                      style: TextStyle(fontSize: 11.5, color: subColor, height: 1.35),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+
         // Preview & Clear Cache row
         Row(
           children: [

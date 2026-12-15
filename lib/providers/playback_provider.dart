@@ -780,17 +780,23 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
     }
   }
 
-  Future<void> jumpToQueueIndex(int index, {int? nonce}) async {
+  Future<void> jumpToQueueIndex(
+    int index, {
+    int? nonce,
+    bool resetCircuitBreaker = true,
+  }) async {
     if (index < 0 || index >= state.queue.length) return;
-    
-    _consecutiveAutoSkips = 0;
+
+    if (resetCircuitBreaker) {
+      _consecutiveAutoSkips = 0;
+    }
     final myNonce = nonce ?? ++_playbackNonce;
     if (nonce == null) {
       _isTransitioning = true;
     }
-    
+
     final targetTrack = _resolveSingleTrackWithLocalDownload(state.queue[index]);
-    
+
     state = state.copyWith(
       currentIndex: index,
       currentTrack: targetTrack,
@@ -799,7 +805,7 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
       status: PlaybackStatus.loading,
     );
     await _saveQueue();
-    
+
     try {
       await _streamTrack(targetTrack, nonce: myNonce);
     } finally {
@@ -995,18 +1001,27 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
             error: 'Failed 3 times. Skipping track.',
           );
           _trackLoadRetries = 0;
-          nextTrack();
+          _scheduleFailureAutoSkip(track.id, nonce);
           return;
         }
 
         try {
           SourceManager.instance.invalidateStreamCache(track);
           // CRITICAL: Use getFreshStreamUrl for YouTube to guarantee a brand new URL
-          final resolvedUrl = isYouTubeTrack
+          String? resolvedUrl = isYouTubeTrack
               ? await SourceManager.instance.getFreshStreamUrl(track)
               : await SourceManager.instance.getStreamUrl(track);
           if (nonce != _playbackNonce) return;
-          
+
+          // If JioSaavn URL failed to stream (e.g., CDN 403/404), try YouTube match fallback.
+          if ((resolvedUrl == null || resolvedUrl == audioUrl) && !isYouTubeTrack) {
+            final ytFallback = await _findYouTubeFallbackUrl(track);
+            if (nonce != _playbackNonce) return;
+            if (ytFallback != null && ytFallback.isNotEmpty) {
+              resolvedUrl = ytFallback;
+            }
+          }
+
           if (resolvedUrl != null && resolvedUrl.isNotEmpty) {
             print('[AURA-PLAY] Retrying with resolved URL: $resolvedUrl');
             final resolvedTrack = track.copyWith(audioUrl: resolvedUrl);
@@ -1042,17 +1057,7 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
         );
         // Automatically skip unplayable track with circuit breaker protection
         if (nonce == _playbackNonce && state.status == PlaybackStatus.error) {
-          _consecutiveAutoSkips++;
-          if (_consecutiveAutoSkips >= _maxConsecutiveAutoSkips) {
-            _handler.logPlaybackEvent(
-              eventName: 'CIRCUIT_BREAKER_TRIGGERED',
-              currentTrackId: track.id,
-              error: 'Circuit breaker triggered after $_consecutiveAutoSkips consecutive auto-skips. Halting auto-advance.',
-            );
-            _consecutiveAutoSkips = 0;
-            return;
-          }
-          nextTrack(isAutoAdvance: true);
+          _scheduleFailureAutoSkip(track.id, nonce);
         }
       }
     } else {
@@ -1067,7 +1072,7 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
           error: 'Failed 3 times resolving URL. Skipping.',
         );
         _trackLoadRetries = 0;
-        nextTrack();
+        _scheduleFailureAutoSkip(track.id, nonce);
         return;
       }
 
@@ -1077,19 +1082,43 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
       );
       // Automatically skip unplayable track with circuit breaker protection
       if (nonce == _playbackNonce && state.status == PlaybackStatus.error) {
-        _consecutiveAutoSkips++;
-        if (_consecutiveAutoSkips >= _maxConsecutiveAutoSkips) {
-          _handler.logPlaybackEvent(
-            eventName: 'CIRCUIT_BREAKER_TRIGGERED',
-            currentTrackId: track.id,
-            error: 'Circuit breaker triggered after $_consecutiveAutoSkips consecutive auto-skips. Halting auto-advance.',
-          );
-          _consecutiveAutoSkips = 0;
-          return;
-        }
-        nextTrack(isAutoAdvance: true);
+        _scheduleFailureAutoSkip(track.id, nonce);
       }
     }
+  }
+
+  /// Finds a YouTube audio stream fallback for a failing JioSaavn track.
+  Future<String?> _findYouTubeFallbackUrl(Track track) async {
+    try {
+      final cleanArtist = track.artist.split(',').first.trim();
+      final query = '${track.title} $cleanArtist audio';
+      final ytMatches = await SourceManager.instance.youTube.searchTracks(query);
+      if (ytMatches.isNotEmpty) {
+        return await SourceManager.instance.youTube.getFreshStreamUrl(ytMatches.first);
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Advances past an unplayable track without resetting the circuit breaker or
+  /// deadlocking the transition lock, halting after [_maxConsecutiveAutoSkips].
+  void _scheduleFailureAutoSkip(String failedTrackId, int expectedNonce) {
+    if (expectedNonce != _playbackNonce) return;
+    _consecutiveAutoSkips++;
+    if (_consecutiveAutoSkips >= _maxConsecutiveAutoSkips) {
+      _handler.logPlaybackEvent(
+        eventName: 'CIRCUIT_BREAKER_TRIGGERED',
+        currentTrackId: failedTrackId,
+        error: 'Circuit breaker triggered after $_consecutiveAutoSkips consecutive auto-skips. Halting auto-advance.',
+      );
+      _consecutiveAutoSkips = 0;
+      return;
+    }
+    Future.microtask(() {
+      if (expectedNonce == _playbackNonce) {
+        nextTrack(isAutoAdvance: true, isFailureSkip: true);
+      }
+    });
   }
 
   Future<void> ensureUpcomingRecommendations() async {
@@ -1392,7 +1421,10 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
 
     try {
       final source = ref.read(musicSourceProvider);
-      List<Track> recommendations = await source.getDynamicRecommendations();
+      List<Track> recommendations = await source.getContextualRecommendations(current);
+      if (recommendations.isEmpty) {
+        recommendations = await source.getDynamicRecommendations();
+      }
 
       if (nonce != _playbackNonce) return;
 
@@ -1477,16 +1509,24 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
     }
   }
 
-  Future<void> nextTrack({bool isCrossfade = false, bool isAutoAdvance = false}) async {
+  Future<void> nextTrack({
+    bool isCrossfade = false,
+    bool isAutoAdvance = false,
+    bool isFailureSkip = false,
+  }) async {
     if (state.queue.isEmpty) return;
-    
+
+    if (!isFailureSkip) {
+      _consecutiveAutoSkips = 0;
+    }
+
     _isTransitioning = true;
     final myNonce = ++_playbackNonce;
-    
+
     _handler.logPlaybackEvent(
       eventName: 'NEXT_TRACK_REQUESTED',
       queueIndex: state.currentIndex,
-      error: 'isCrossfade=$isCrossfade, isAutoAdvance=$isAutoAdvance, nonce=$myNonce',
+      error: 'isCrossfade=$isCrossfade, isAutoAdvance=$isAutoAdvance, isFailureSkip=$isFailureSkip, nonce=$myNonce',
     );
 
     if (state.isSleepTimerEndOfTrack) {
@@ -1496,12 +1536,18 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
       _isTransitioning = false;
       return;
     }
-    
+
+    // Hold transition lock ONLY for synchronous/fast queue & index mutations,
+    // releasing before async streaming so rapid skips or failure skips never deadlock.
+    int nextIdx = -1;
+    bool shouldAutoRecommend = false;
+    bool shouldRepeatOne = false;
+
     await _lock.acquire();
     try {
       if (_playbackNonce != myNonce) return;
 
-      if (state.currentTrack != null) {
+      if (!isFailureSkip && state.currentTrack != null) {
         final skippedTrack = state.currentTrack!;
         final playedSec = state.currentPosition.inSeconds;
 
@@ -1511,7 +1557,7 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
           state.totalDuration,
         );
 
-        if (playedSec < 30) {
+        if (!isAutoAdvance && playedSec < 30) {
           final skippedGenre = skippedTrack.genre.trim().toUpperCase();
           final skippedArtist = skippedTrack.artist.split(',').first.trim();
 
@@ -1536,21 +1582,36 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
         }
       }
 
-      if (state.repeatMode == RepeatMode.one && state.currentTrack != null && isAutoAdvance) {
+      if (state.repeatMode == RepeatMode.one && state.currentTrack != null && isAutoAdvance && !isFailureSkip) {
+        shouldRepeatOne = true;
+      } else {
+        nextIdx = state.currentIndex + 1;
+        if (nextIdx >= state.queue.length) {
+          if (state.repeatMode == RepeatMode.all) {
+            nextIdx = 0;
+          } else {
+            shouldAutoRecommend = true;
+          }
+        }
+      }
+    } finally {
+      _lock.release();
+    }
+
+    try {
+      if (_playbackNonce != myNonce) return;
+
+      if (shouldRepeatOne && state.currentTrack != null) {
         await _streamTrack(state.currentTrack!, nonce: myNonce);
         return;
       }
 
-      int nextIdx = state.currentIndex + 1;
-      if (nextIdx >= state.queue.length) {
-        if (state.repeatMode == RepeatMode.all) {
-          nextIdx = 0;
-        } else {
-          await _autoPlayNextRecommended(nonce: myNonce);
-          return;
-        }
+      if (shouldAutoRecommend) {
+        await _autoPlayNextRecommended(nonce: myNonce);
+        return;
       }
 
+      if (nextIdx < 0 || nextIdx >= state.queue.length) return;
       final nextTrackItem = state.queue[nextIdx];
 
       if (isCrossfade && StorageService.isCrossfadeEnabled()) {
@@ -1564,8 +1625,8 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
           audioUrl = downloadedPath;
         }
 
-        final bool isTargetLocal = !kIsWeb && !audioUrl.startsWith('http') && 
-            File(audioUrl).existsSync() && 
+        final bool isTargetLocal = !kIsWeb && !audioUrl.startsWith('http') &&
+            File(audioUrl).existsSync() &&
             File(audioUrl).lengthSync() > 0;
 
         if (!isTargetLocal && (audioUrl.isEmpty || (!audioUrl.startsWith('http') && (!kIsWeb && !File(audioUrl).existsSync())))) {
@@ -1574,7 +1635,7 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
             currentTrackId: targetTrack.id,
           );
           final resolved = await AudioUrlResolver.instance.resolveAudioUrl(targetTrack, forceFresh: true);
-          if (myNonce != _playbackNonce) return; // aborted by a newer transition request
+          if (myNonce != _playbackNonce) return;
           if (resolved != null && resolved.isNotEmpty) {
             audioUrl = resolved;
             targetTrack = targetTrack.copyWith(audioUrl: audioUrl);
@@ -1616,21 +1677,17 @@ class PlaybackNotifier extends Notifier<PlaybackState> {
             _preloadUpcomingTracks();
             ensureUpcomingRecommendations();
           } else {
-            // Fallback to normal jump if crossfade failed
-            await jumpToQueueIndex(nextIdx, nonce: myNonce);
+            await jumpToQueueIndex(nextIdx, nonce: myNonce, resetCircuitBreaker: !isFailureSkip);
           }
         } else {
           _isCrossfading = false;
-          // Fallback to normal jump on URL resolution failure
-          await jumpToQueueIndex(nextIdx, nonce: myNonce);
+          await jumpToQueueIndex(nextIdx, nonce: myNonce, resetCircuitBreaker: !isFailureSkip);
         }
       } else {
-        await jumpToQueueIndex(nextIdx, nonce: myNonce);
+        await jumpToQueueIndex(nextIdx, nonce: myNonce, resetCircuitBreaker: !isFailureSkip);
       }
     } finally {
-      _lock.release();
       _isTransitioning = false;
-      // If crossfade was requested but failed or wasn't taken, ensure flag is reset
       if (isCrossfade) _isCrossfading = false;
     }
   }

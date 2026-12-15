@@ -7,7 +7,6 @@ import '../storage/storage_service.dart';
 import '../recommendation/recommendation_engine.dart';
 import '../audio/audio_url_resolver.dart';
 import '../audio/des_cipher.dart';
-import '../ai/ai_service.dart';
 
 class JamendoSource implements MusicSource {
   final Dio _dio = Dio();
@@ -61,12 +60,12 @@ class JamendoSource implements MusicSource {
   @override
   Future<List<Track>> getTrendingTracks() async {
     final preferredLangs = StorageService.getPreferredLanguages();
-    String query = 'trending';
+    String query = 'latest trending songs';
     if (preferredLangs.isNotEmpty) {
-      query = preferredLangs.first.toLowerCase();
+      query = 'latest ${preferredLangs.first.toLowerCase()} songs';
     }
     try {
-      final page = math.Random().nextInt(3) + 1;
+      final page = math.Random().nextInt(2) + 1;
       final data = await _fetchFromApi('/search/songs?query=${Uri.encodeComponent(query)}&page=$page');
       if (data != null) {
         final tracks = _parseTracks(data);
@@ -128,64 +127,46 @@ class JamendoSource implements MusicSource {
   Future<List<Track>> getTracksByGenre(String genre) async {
     final cleanGenre = genre.trim();
     final lowerGenre = cleanGenre.toLowerCase();
-    print('[AURA-GENRE] getTracksByGenre requested for: "$cleanGenre"');
+    print('[AURA-GENRE] getTracksByGenre (latest non-AI) requested for: "$cleanGenre"');
 
-    // 1. Ask AI for TOP CHARTING HITS search queries specific to this language
-    List<String> targetQueries = [];
-    try {
-      final aiPrompt = '''
-You are an expert music curator. Provide a JSON array of 4 search queries to find TOP CHARTING authentic hit songs exclusively for language/genre "$cleanGenre".
-Rules:
-- Each query MUST specify "$cleanGenre" (e.g. "top $cleanGenre hits", "$cleanGenre trending songs", "popular $cleanGenre chartbusters").
-- DO NOT include year numbers like 2026 or 2025, or phrases like "new year" or "dj remix" in the queries.
-- Output ONLY valid JSON array of strings.
-''';
-      final (aiResult, provider) = await AiService.instance.generate(aiPrompt);
-      print('[AURA-GENRE] AI ($provider) suggested query for "$cleanGenre": $aiResult');
-      final decoded = jsonDecode(aiResult);
-      if (decoded is List) {
-        targetQueries = decoded.map((e) => e.toString()).where((q) => q.isNotEmpty).toList();
-      }
-    } catch (e) {
-      print('[AURA-GENRE] AI prompt failed for "$cleanGenre" ($e), using dynamic fallbacks');
-    }
-
-    if (targetQueries.isEmpty) {
-      if (lowerGenre.contains('punjabi')) {
-        targetQueries = [
-          'top punjabi hits',
-          'popular punjabi songs',
-          'punjabi chartbusters',
-          'Karan Aujla hits',
-        ];
-      } else if (lowerGenre.contains('hindi') || lowerGenre.contains('bollywood')) {
-        targetQueries = [
-          'top bollywood romantic hits',
-          'popular hindi songs',
-          'hindi chartbusters',
-          'Arijit Singh hits',
-        ];
-      } else if (lowerGenre.contains('english') || lowerGenre.contains('pop')) {
-        targetQueries = [
-          'top english pop hits',
-          'popular billboard songs',
-          'global pop chartbusters',
-          'Taylor Swift hits',
-        ];
-      } else if (lowerGenre.contains('haryanvi')) {
-        targetQueries = [
-          'top haryanvi hits',
-          'popular haryanvi songs',
-          'haryanvi chartbusters',
-          'MC Square hits',
-        ];
-      } else {
-        targetQueries = [
-          'top $cleanGenre hits',
-          'popular $cleanGenre songs',
-          '$cleanGenre chartbusters',
-        ];
-      }
+    // Direct latest-song queries (no AI call overhead or failure delays).
+    final List<String> targetQueries;
+    if (lowerGenre.contains('punjabi')) {
+      targetQueries = [
+        'latest punjabi songs',
+        'new punjabi hits',
+        'trending punjabi songs',
+      ];
+    } else if (lowerGenre.contains('hindi') || lowerGenre.contains('bollywood')) {
+      targetQueries = [
+        'latest hindi songs',
+        'new bollywood hits',
+        'trending hindi songs',
+      ];
+    } else if (lowerGenre.contains('english') || lowerGenre.contains('pop')) {
+      targetQueries = [
+        'latest english songs',
+        'new pop hits',
+        'trending billboard songs',
+      ];
+    } else if (lowerGenre.contains('haryanvi')) {
+      targetQueries = [
+        'latest haryanvi songs',
+        'new haryanvi hits',
+        'trending haryanvi songs',
+      ];
+    } else if (lowerGenre.isEmpty || lowerGenre == 'all' || lowerGenre == 'all hits') {
+      targetQueries = [
+        'latest trending songs',
+        'new hindi punjabi hits',
+        'latest chartbusters',
+      ];
+    } else {
+      targetQueries = [
+        'latest $cleanGenre songs',
+        'new $cleanGenre hits',
+        'trending $cleanGenre songs',
+      ];
     }
 
     // 2. Fetch live tracks from API mirrors using targetQueries

@@ -7,6 +7,7 @@ class HapticSettings {
   static const String _keyIntensity = 'music_haptics_intensity';
   static const String _keyBassSensitivity = 'music_haptics_bass_sensitivity';
   static const String _keySyncOffsetMs = 'music_haptics_sync_offset_ms';
+  static const String _keyPlayInBackground = 'music_haptics_play_in_background';
 
   /// Master on/off toggle for music-synced haptics.
   final bool enabled;
@@ -23,11 +24,16 @@ class HapticSettings {
   /// Positive values delay haptics to match Bluetooth A2DP audio latency.
   final int syncOffsetMs;
 
+  /// Whether to continue playing haptics while the app is minimized / screen is off (Android).
+  /// Increases battery power consumption.
+  final bool playInBackground;
+
   const HapticSettings({
     this.enabled = false,
     this.intensity = 0.68,
     this.bassSensitivity = 1.0,
     this.syncOffsetMs = 0,
+    this.playInBackground = false,
   });
 
   HapticSettings copyWith({
@@ -35,12 +41,14 @@ class HapticSettings {
     double? intensity,
     double? bassSensitivity,
     int? syncOffsetMs,
+    bool? playInBackground,
   }) {
     return HapticSettings(
       enabled: enabled ?? this.enabled,
       intensity: (intensity ?? this.intensity).clamp(0.0, 1.0),
       bassSensitivity: (bassSensitivity ?? this.bassSensitivity).clamp(0.5, 2.0),
       syncOffsetMs: (syncOffsetMs ?? this.syncOffsetMs).clamp(-300, 300),
+      playInBackground: playInBackground ?? this.playInBackground,
     );
   }
 
@@ -51,6 +59,7 @@ class HapticSettings {
       intensity: (prefs.getDouble(_keyIntensity) ?? 0.68).clamp(0.0, 1.0),
       bassSensitivity: (prefs.getDouble(_keyBassSensitivity) ?? 1.0).clamp(0.5, 2.0),
       syncOffsetMs: (prefs.getInt(_keySyncOffsetMs) ?? 0).clamp(-300, 300),
+      playInBackground: prefs.getBool(_keyPlayInBackground) ?? false,
     );
   }
 
@@ -61,6 +70,7 @@ class HapticSettings {
       prefs.setDouble(_keyIntensity, intensity),
       prefs.setDouble(_keyBassSensitivity, bassSensitivity),
       prefs.setInt(_keySyncOffsetMs, syncOffsetMs),
+      prefs.setBool(_keyPlayInBackground, playInBackground),
     ]);
   }
 
@@ -71,11 +81,13 @@ class HapticSettings {
         other.enabled == enabled &&
         other.intensity == intensity &&
         other.bassSensitivity == bassSensitivity &&
-        other.syncOffsetMs == syncOffsetMs;
+        other.syncOffsetMs == syncOffsetMs &&
+        other.playInBackground == playInBackground;
   }
 
   @override
-  int get hashCode => Object.hash(enabled, intensity, bassSensitivity, syncOffsetMs);
+  int get hashCode =>
+      Object.hash(enabled, intensity, bassSensitivity, syncOffsetMs, playInBackground);
 }
 
 /// Riverpod notifier managing [HapticSettings] persistence and live updates.
@@ -113,6 +125,11 @@ class HapticSettingsNotifier extends Notifier<HapticSettings> {
 
   Future<void> setSyncOffsetMs(int offsetMs) async {
     state = state.copyWith(syncOffsetMs: offsetMs);
+    await state.save();
+  }
+
+  Future<void> setPlayInBackground(bool playInBackground) async {
+    state = state.copyWith(playInBackground: playInBackground);
     await state.save();
   }
 

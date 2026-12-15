@@ -66,6 +66,7 @@ class MusicHapticsCoordinator with WidgetsBindingObserver {
   bool _repeatAll = false;
   HapticSettings _settings = const HapticSettings();
   bool _isPlaying = false;
+  bool _isAppForeground = true;
   double _playbackSpeed = 1.0;
 
   final StreamController<MusicHapticsStatusSnapshot> _statusController =
@@ -107,14 +108,15 @@ class MusicHapticsCoordinator with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    final isForeground = state == AppLifecycleState.resumed || state == AppLifecycleState.inactive;
-    _player.setForeground(isForeground);
+    _isAppForeground = state == AppLifecycleState.resumed || state == AppLifecycleState.inactive;
+    _player.setForeground(_isAppForeground || _settings.playInBackground);
   }
 
   Future<void> updateSettings(HapticSettings settings) async {
     final wasEnabled = _settings.enabled;
     _settings = settings;
     _player.updateSettings(settings);
+    _player.setForeground(_isAppForeground || settings.playInBackground);
 
     if (_initFuture != null) {
       await _initFuture;
